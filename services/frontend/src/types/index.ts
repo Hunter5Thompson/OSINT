@@ -410,6 +410,8 @@ export interface ReportMessage {
   text: string;
   ts: string;
   refs: string[];
+  analysis_status?: IntelAnalysis["status"];
+  answerability?: IntelAnalysis["answerability"];
   assessment_status?: IntelAnalysis["assessment_status"];
   verification_status?: IntelAnalysis["verification_status"];
   evidence_summary?: IntelAnalysis["evidence_summary"];
@@ -421,6 +423,8 @@ export interface ReportMessageCreate {
   text: string;
   ts?: string;
   refs?: string[];
+  analysis_status?: IntelAnalysis["status"];
+  answerability?: IntelAnalysis["answerability"];
   assessment_status?: IntelAnalysis["assessment_status"];
   verification_status?: IntelAnalysis["verification_status"];
   evidence_summary?: IntelAnalysis["evidence_summary"];

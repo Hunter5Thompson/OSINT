@@ -324,6 +324,8 @@ async def _save_resolved_country_briefing(
                 text=chat,
                 ts=body.analysis.timestamp,
                 refs=body.analysis.sources_used[:6],
+                analysis_status=body.analysis.status,
+                answerability=body.analysis.answerability,
                 assessment_status=body.analysis.assessment_status,
                 verification_status=body.analysis.verification_status,
                 evidence_summary=body.analysis.evidence_summary,

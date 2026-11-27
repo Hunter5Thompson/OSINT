@@ -101,6 +101,8 @@ REPORT_MESSAGES_BY_REPORT_ID = (
     "  coalesce(m.text, '') AS text, "
     "  toString(m.ts) AS ts, "
     "  coalesce(m.refs, []) AS refs, "
+    "  m.analysis_status AS analysis_status, "
+    "  m.answerability AS answerability, "
     "  m.assessment_status_json AS assessment_status_json, "
     "  m.verification_status AS verification_status, "
     "  m.evidence_summary_json AS evidence_summary_json, "

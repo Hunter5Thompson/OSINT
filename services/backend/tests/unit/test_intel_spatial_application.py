@@ -74,7 +74,9 @@ class _Client:
     def __init__(self) -> None:
         self.payload: dict[str, object] | None = None
 
-    async def post(self, _url: str, *, json: dict[str, object], timeout: float) -> _Response:
+    async def post(
+        self, _url: str, *, json: dict[str, object], timeout: float, headers: dict[str, str],
+    ) -> _Response:
         self.payload = json
         assert timeout == 300.0
         return _Response()

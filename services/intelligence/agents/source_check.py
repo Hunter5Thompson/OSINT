@@ -1,6 +1,5 @@
 """Dimensional source-only audit; acceptance is not factual verification."""
 
-import asyncio
 import json
 import re
 from dataclasses import dataclass, field
@@ -9,6 +8,8 @@ from typing import Literal
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import HumanMessage, SystemMessage
 from pydantic import BaseModel, ConfigDict, Field
+
+from query_timing import timed_phase
 
 Verdict = Literal["preserved", "changed", "unclear"]
 DIMENSIONS = ("attribution", "action", "polarity", "conditions", "modality", "time", "inference")
@@ -91,7 +92,7 @@ async def check_statements(pairs: list[dict[str, str]], model: BaseChatModel) ->
     schema = Checks.model_json_schema()
     schema["$defs"]["Check"]["properties"]["id"]["enum"] = sorted(ids)
     try:
-        async with asyncio.timeout(40):
+        async with timed_phase("source_check", deadline_s=40, model=model):
             response = await model.ainvoke(
                 [
                     SystemMessage(content=_INSTRUCTIONS),

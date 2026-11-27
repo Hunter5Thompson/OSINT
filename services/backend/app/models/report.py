@@ -105,6 +105,8 @@ class ReportMessage(BaseModel):
     text: str
     ts: datetime = Field(default_factory=_utc_now)
     refs: list[str] = Field(default_factory=list)
+    analysis_status: Literal["completed", "partial"] | None = None
+    answerability: Literal["insufficient_evidence", "undetermined"] | None = None
     assessment_status: AssessmentStatus | None = None
     verification_status: Literal["unverified"] | None = None
     evidence_summary: list[EvidenceSummary] | None = None
@@ -116,6 +118,8 @@ class ReportMessageCreate(BaseModel):
     text: str = Field(..., min_length=1, max_length=8000)
     ts: datetime | None = None
     refs: list[str] = Field(default_factory=list)
+    analysis_status: Literal["completed", "partial"] | None = None
+    answerability: Literal["insufficient_evidence", "undetermined"] | None = None
     assessment_status: AssessmentStatus | None = None
     verification_status: Literal["unverified"] | None = None
     evidence_summary: list[EvidenceSummary] | None = None

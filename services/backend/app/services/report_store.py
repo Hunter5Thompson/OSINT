@@ -223,6 +223,8 @@ def _row_to_message(row: dict[str, Any]) -> ReportMessage:
         text=str(row.get("text") or ""),
         ts=_decode_row_datetime(row, "ts"),
         refs=[str(v) for v in (row.get("refs") or [])],
+        analysis_status=row.get("analysis_status"),
+        answerability=row.get("answerability"),
         assessment_status=_decode_assessment_status(row.get("assessment_status_json")),
         verification_status=(
             "unverified" if row.get("verification_status") == "unverified" else None
@@ -567,6 +569,8 @@ async def append_report_message(
             "text": payload.text,
             "ts": ts.isoformat(),
             "refs": payload.refs,
+            "analysis_status": payload.analysis_status,
+            "answerability": payload.answerability,
             "assessment_status_json": (
                 payload.assessment_status.model_dump_json()
                 if payload.assessment_status is not None
@@ -574,8 +578,10 @@ async def append_report_message(
             ),
             "verification_status": payload.verification_status,
             "evidence_summary_json": _encode_evidence_summary(payload.evidence_summary),
-        "research_coverage_json": (payload.research_coverage.model_dump_json()
-                                   if payload.research_coverage is not None else None),
+            "research_coverage_json": (
+                payload.research_coverage.model_dump_json()
+                if payload.research_coverage is not None else None
+            ),
             "ordering": time.time_ns(),
             "now": datetime.now(UTC).isoformat(),
         },

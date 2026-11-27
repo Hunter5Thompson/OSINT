@@ -18,6 +18,7 @@ from graph.result import PipelineFailureError
 from graph.workflow import run_intelligence_query, shutdown_graph_client
 from model_readiness import check_model_readiness
 from query_lifecycle import ClientDisconnectedError, run_connected
+from query_timing import QueryTimingMiddleware, record_query_outcome, timed_phase
 from rag import retriever
 from rag.notebooks import notebook_readiness
 from spatial import RetrievalSpatialRelation
@@ -48,6 +49,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
 
 
 app = FastAPI(title="WorldView Intelligence Service", version="0.2.0", lifespan=lifespan)
+app.add_middleware(QueryTimingMiddleware)
 
 
 @app.exception_handler(PipelineFailureError)
@@ -180,12 +182,20 @@ async def query_intelligence(req: QueryRequest) -> dict[str, object] | JSONRespo
 @app.post("/query", response_model=None)
 async def query_connected(req: QueryRequest, request: Request) -> dict[str, object] | JSONResponse:
     try:
-        return await run_connected(
-            query_intelligence(req),
-            request.is_disconnected,
-            timeout_s=settings.query_timeout_s,
-        )
+        # run_connected owns cancellation and joins the downstream work before
+        # returning. The outer timer records that entire interval.
+        async with timed_phase("request_work", deadline_s=None):
+            result = await run_connected(
+                query_intelligence(req),
+                request.is_disconnected,
+                timeout_s=settings.query_timeout_s,
+            )
+        outcome = result.get("status", "completed") if isinstance(result, dict) else "rejected"
+        record_query_outcome(str(outcome))
+        return result
     except ClientDisconnectedError:
+        record_query_outcome("cancelled")
         return JSONResponse(status_code=499, content={"detail": "Query cancelled by caller"})
     except TimeoutError:
+        record_query_outcome("timeout")
         return JSONResponse(status_code=504, content={"detail": "Query time limit exceeded"})

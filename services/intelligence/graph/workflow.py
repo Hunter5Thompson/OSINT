@@ -33,6 +33,7 @@ from graph.client import GraphClient
 from graph.current_research import current_research_node, reconcile_coverage
 from graph.result import PipelineFailureError, insufficient_evidence
 from graph.state import AgentState
+from query_timing import timed_phase
 from rag.current import ResearchContext, open_research
 from rag.evidence import (
     eligible_current_evidence,
@@ -222,6 +223,34 @@ def derive_sources_used(artifacts: Sequence[dict]) -> list[str]:
     return ordered
 
 
+def _research_fields(
+    coverage: dict | None,
+    artifacts: Sequence[dict],
+    *,
+    markers: Sequence[SpatialApplicationMarkerV1],
+    events: Sequence[dict],
+) -> dict:
+    """Finalize status and provenance from the evidence used by this result."""
+    gaps = []
+    if any(event.get("status") == "blocked" for event in events):
+        gaps.append("supplemental_tool_blocked")
+    if any(marker.completeness != "complete" for marker in markers):
+        gaps.append("supplemental_spatial_coverage_partial")
+    if coverage is not None and gaps:
+        coverage = {
+            **coverage,
+            "status": "partial" if coverage["status"] == "complete" else coverage["status"],
+            "gaps": list(dict.fromkeys([*coverage["gaps"], *gaps])),
+        }
+    limited = bool(gaps or (coverage and coverage["status"] != "complete"))
+    return {
+        "status": "partial" if limited else "completed",
+        "research_coverage": coverage,
+        "sources_used": derive_sources_used(artifacts),
+        "evidence_summary": evidence_time_summary(list(artifacts)),
+    }
+
+
 # ── ReAct Node Functions ──────────────────────────────────────────────────────
 
 
@@ -275,7 +304,8 @@ async def react_agent_node(state: AgentState) -> dict:
                 HumanMessage(content="Continue your analysis based on the tool results above.")
             )
 
-        response = await llm.ainvoke(messages)
+        async with timed_phase("react_draft", model=llm):
+            response = await llm.ainvoke(messages)
 
         # These are proposals. Only the execution boundary accounts for starts.
         tool_calls = getattr(response, "tool_calls", None) or []
@@ -391,9 +421,10 @@ async def react_synthesis_node(state: AgentState) -> dict:
             budget=SYNTHESIS_RESEARCH_MAX_CHARS,
         )
         retrieval_failed = any(marker.status == "failed" for marker in application_markers)
+        tool_events = state.get("tool_events", [])
         budget_blocked_ids = {
             event["tool_call_id"]
-            for event in state.get("tool_events", [])
+            for event in tool_events
             if event.get("status") == "blocked" and event.get("reason") == "budget_exhausted"
         }
         tool_failed = any(
@@ -415,21 +446,6 @@ async def react_synthesis_node(state: AgentState) -> dict:
                     "supplemental_tool_failed",
                 ],
             }
-        if not evidence_artifacts:
-            return {
-                **insufficient_evidence(),
-                "status": "partial"
-                if bool(
-                    state.get("research_coverage")
-                    and state["research_coverage"]["status"] != "complete"
-                )
-                or any(marker.completeness != "complete" for marker in application_markers)
-                or any(e.get("status") == "blocked" for e in state.get("tool_events", []))
-                else "completed",
-                "spatial_application": spatial_application,
-                "research_coverage": coverage,
-                "agent_chain": state.get("agent_chain", []) + ["evidence_gate"],
-            }
         consumed_items = evidence_items_from_artifact(evidence_artifacts)
         if coverage:
             coverage = reconcile_coverage(
@@ -438,18 +454,26 @@ async def react_synthesis_node(state: AgentState) -> dict:
                 require_occurrence=require_occurrence,
                 scoped_ids=scoped_evidence_ids,
             )
-        if coverage and coverage["situation"] != "evidence_available":
+        if not evidence_artifacts:
             return {
                 **insufficient_evidence(),
-                "status": "partial",
+                **_research_fields(coverage, [], markers=application_markers, events=tool_events),
+                "spatial_application": spatial_application,
+                "agent_chain": state.get("agent_chain", []) + ["evidence_gate"],
+            }
+        if coverage and coverage["situation"] != "evidence_available":
+            if coverage["status"] == "complete":
+                coverage = {**coverage, "status": "partial"}
+            return {
+                **insufficient_evidence(),
+                **_research_fields(
+                    coverage, evidence_artifacts, markers=application_markers, events=tool_events,
+                ),
                 "synthesis": "Die aktuelle Recherche liefert keine ausreichend datierten, "
                 "lesbaren Originalbelege. Eine aktuelle Lagebewertung und eine Prognose "
                 "für die nächsten 48 Stunden bleiben offen. Archivmaterial und Suchtreffer "
                 "stehen zur Prüfung im Quellenbereich; sie bestätigen kein neues Ereignis.",
-                "sources_used": derive_sources_used(evidence_artifacts),
-                "evidence_summary": evidence_time_summary(evidence_artifacts),
                 "spatial_application": spatial_application,
-                "research_coverage": coverage,
                 "agent_chain": state.get("agent_chain", []) + ["current_evidence_gate"],
             }
         if consumed_items and all(item.knowledge_role == "method" for item in consumed_items):
@@ -458,8 +482,9 @@ async def react_synthesis_node(state: AgentState) -> dict:
                 "synthesis": "Die Recherche liefert ausschließlich Methodenmaterial. "
                 "Damit lassen sich Analyseverfahren erläutern, aber keine aktuellen Ereignisse "
                 "oder Bedrohungen belegen. Die gefundenen Methoden stehen im Quellenbereich.",
-                "sources_used": derive_sources_used(evidence_artifacts),
-                "evidence_summary": evidence_time_summary(evidence_artifacts),
+                **_research_fields(
+                    coverage, evidence_artifacts, markers=application_markers, events=tool_events,
+                ),
                 "spatial_application": spatial_application,
                 "agent_chain": state.get("agent_chain", []) + ["evidence_gate"],
             }
@@ -584,16 +609,15 @@ async def react_synthesis_node(state: AgentState) -> dict:
                 }
                 return {
                     **insufficient_evidence(),
-                    "status": "partial",
+                    **_research_fields(
+                        coverage, evidence_artifact(current_items),
+                        markers=application_markers, events=tool_events,
+                    ),
                     "synthesis": content,
-                    "sources_used": derive_sources_used(evidence_artifact(current_items)),
-                    "evidence_summary": evidence_time_summary(evidence_artifact(current_items)),
                     "spatial_application": spatial_application,
-                    "research_coverage": coverage,
                     "agent_chain": state.get("agent_chain", []) + ["current_relevance_gate"],
                 }
             evidence_artifacts = evidence_artifact(current_items)
-            derived_sources = derive_sources_used(evidence_artifacts)
             response = AIMessage(content=content)
         elif has_original_passages:
             content = await compose_report(
@@ -604,7 +628,8 @@ async def react_synthesis_node(state: AgentState) -> dict:
             )
             response = AIMessage(content=content)
         else:
-            response = await llm.ainvoke(messages)
+            async with timed_phase("model_draft", model=llm):
+                response = await llm.ainvoke(messages)
             content = (
                 response.content if isinstance(response.content, str) else str(response.content)
             )
@@ -617,27 +642,22 @@ async def react_synthesis_node(state: AgentState) -> dict:
                 "assessment_parse_failed", stage="react_synthesis", issues=assessment.issues
             )
         content = annotate_assessment(content, assessment)
-        research_limited = (
-            bool(coverage and coverage["status"] != "complete")
-            or any(event.get("status") == "blocked" for event in state.get("tool_events", []))
-            or any(marker.completeness != "complete" for marker in application_markers)
+        fields = _research_fields(
+            coverage, evidence_artifacts, markers=application_markers, events=tool_events,
         )
-        if research_limited:
+        if fields["status"] == "partial":
             content = (
                 "Recherche unvollständig: Werkzeugbudget oder Teilquellen begrenzen "
                 "diese Antwort.\n\n" + content
             )
 
         return {
-            "status": "partial" if research_limited else "completed",
+            **fields,
             "answerability": "undetermined",
-            "research_coverage": coverage,
             "synthesis": content,
             "threat_assessment": assessment.threat,
             "confidence": assessment.confidence,
             "assessment_status": assessment.status,
-            "sources_used": derived_sources,
-            "evidence_summary": evidence_time_summary(evidence_artifacts),
             "agent_chain": state.get("agent_chain", []) + ["synthesis"],
             "messages": [response],
             "spatial_application": spatial_application,
@@ -917,10 +937,8 @@ async def run_intelligence_query(
             as_of=query_started_at,
         ) as context:
             graph = legacy_graph if use_legacy else react_graph
-            result = await asyncio.wait_for(
-                graph.ainvoke(initial_state, context=context, **trace_kwargs()),
-                timeout=settings.react_total_timeout_s,
-            )
+            async with timed_phase("workflow", deadline_s=settings.react_total_timeout_s):
+                result = await graph.ainvoke(initial_state, context=context, **trace_kwargs())
     except (TimeoutError, Exception) as e:
         if not use_legacy:
             # Fail closed: a ReAct failure must surface to the backend as a

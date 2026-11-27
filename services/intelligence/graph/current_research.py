@@ -5,6 +5,7 @@ from datetime import datetime
 from langgraph.runtime import Runtime
 
 from graph.state import AgentState
+from query_timing import timed_phase
 from rag.current import ResearchContext, ResearchResult
 from rag.evidence import EvidenceItem, eligible_current_evidence, pack_with_lineage
 
@@ -31,7 +32,8 @@ async def current_research_node(state: AgentState, runtime: Runtime[ResearchCont
     context = runtime.context
     if context is None or context.research is None:
         return {}
-    result = await context.research.search(context.public_question)
+    async with timed_phase("baseline_retrieval"):
+        result = await context.research.search(context.public_question)
     return {
         **research_update(result),
         "agent_chain": state.get("agent_chain", []) + ["current_research"],
@@ -67,7 +69,9 @@ def reconcile_coverage(
             result["gaps"] = [g for g in coverage["gaps"] if g != "spatial_occurrence_unproven"]
         if result["status"] == "unavailable":
             result["status"] = "partial"
-    elif require_occurrence:
+    elif require_occurrence or result["situation"] == "evidence_available":
+        if result["situation"] == "evidence_available":
+            result["gaps"] = [*result["gaps"], "no_consumed_current_evidence"]
         result["situation"] = "insufficient_evidence"
         result["status"] = "partial"
     return result
