@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 from abc import ABC, abstractmethod
 from datetime import UTC, datetime
@@ -15,6 +14,7 @@ from qdrant_client.models import Distance, PointStruct, VectorParams
 
 from config import Settings
 from feeds.provenance import dataset_provenance
+from feeds.thread_work import run_blocking
 from graph_integrity.spatial_normalizer import load_active_normalization_index
 from qdrant_doctor.schema import validate_collection_schema
 from source_spatial import observation_refresh_fragment, project_feed_spatial
@@ -46,12 +46,12 @@ class BaseCollector(ABC):
             return
 
         enable_hybrid: bool = getattr(self.settings, "enable_hybrid", False)
-        collections = await asyncio.to_thread(
+        collections = await run_blocking(
             lambda: self.qdrant.get_collections().collections
         )
 
         if not any(c.name == self.settings.qdrant_collection for c in collections):
-            await asyncio.to_thread(
+            await run_blocking(
                 lambda: self.qdrant.create_collection(
                     collection_name=self.settings.qdrant_collection,
                     vectors_config=VectorParams(
@@ -63,7 +63,7 @@ class BaseCollector(ABC):
             log.info("qdrant_collection_created", collection=self.settings.qdrant_collection)
         else:
             # Collection exists — validate schema before any write
-            info = await asyncio.to_thread(
+            info = await run_blocking(
                 lambda: self.qdrant.get_collection(self.settings.qdrant_collection)
             )
             validate_collection_schema(info, enable_hybrid=enable_hybrid)
@@ -92,7 +92,7 @@ class BaseCollector(ABC):
         return int(content_hash[:16], 16)
 
     async def _dedup_check(self, point_id: int) -> bool:
-        existing = await asyncio.to_thread(
+        existing = await run_blocking(
             self.qdrant.retrieve,
             collection_name=self.settings.qdrant_collection,
             ids=[point_id],
@@ -128,7 +128,7 @@ class BaseCollector(ABC):
                 payload = {**source_payload, **project_feed_spatial(point.payload, index)}
                 point = point.model_copy(update={"payload": payload})
             projected.append(point)
-        await asyncio.to_thread(
+        await run_blocking(
             self.qdrant.upsert,
             collection_name=self.settings.qdrant_collection,
             points=projected,
@@ -179,4 +179,4 @@ class BaseCollector(ABC):
         try:
             await self.http.aclose()
         finally:
-            await asyncio.to_thread(self.qdrant.close)
+            await run_blocking(self.qdrant.close)

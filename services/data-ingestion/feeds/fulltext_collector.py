@@ -21,6 +21,7 @@ from feeds._fulltext_fetch import fetch_fulltext
 from feeds.content_quality import content_junk_reason, strip_data_uris
 from feeds.fulltext_chunker import chunk_markdown
 from feeds.provenance import ingestion_timestamps
+from feeds.thread_work import run_blocking
 from qdrant_doctor.schema import validate_collection_schema
 from qdrant_spatial import unavailable_spatial_payload
 
@@ -201,8 +202,8 @@ class FulltextCollector:
 
     async def collect(self) -> None:
         # Schema preflight before select/writes — propagates on mismatch (nothing upserted).
-        await asyncio.to_thread(self._ensure_collection_ready)
-        records = await asyncio.to_thread(self._select)
+        await run_blocking(self._ensure_collection_ready)
+        records = await run_blocking(self._select)
         log.info("fulltext_batch", count=len(records))
         for rec in records:
             try:
@@ -281,7 +282,7 @@ class FulltextCollector:
                 ),
             ))
         # Phase 1: upsert chunks. Phase 2: supersede the teaser. NEVER reorder these.
-        await asyncio.to_thread(
+        await run_blocking(
             self.qdrant.upsert,
             collection_name=settings.qdrant_collection,
             points=points,
@@ -296,7 +297,7 @@ class FulltextCollector:
 
     async def _mark(self, rec, payload: dict) -> None:
         """Soft-update the teaser by its Qdrant record.id (NOT url)."""
-        await asyncio.to_thread(
+        await run_blocking(
             self.qdrant.set_payload,
             collection_name=settings.qdrant_collection,
             payload=payload,
@@ -317,7 +318,7 @@ class FulltextCollector:
         })
 
     async def close(self) -> None:
-        await asyncio.to_thread(self.qdrant.close)
+        await run_blocking(self.qdrant.close)
 
 
 def _now() -> str:

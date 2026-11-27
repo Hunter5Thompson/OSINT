@@ -6,7 +6,6 @@ Distance/time proximity is an observation, not independent corroboration.
 
 from __future__ import annotations
 
-import asyncio
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
@@ -22,6 +21,7 @@ from qdrant_client.models import (
 
 from config import Settings
 from feeds.geo import haversine_km
+from feeds.thread_work import run_blocking
 from graph_integrity.spatial_normalizer import load_active_normalization_index
 
 log = structlog.get_logger(__name__)
@@ -159,7 +159,7 @@ class CorrelationJob:
         results: list[Any] = []
         offset = None
         while True:
-            points, next_offset = await asyncio.to_thread(
+            points, next_offset = await run_blocking(
                 self.qdrant.scroll,
                 collection_name=self.settings.qdrant_collection,
                 scroll_filter=filter,
@@ -380,4 +380,4 @@ RETURN count(r) AS written
             log.info("correlation.run.complete")
 
     async def close(self) -> None:
-        await asyncio.to_thread(self.qdrant.close)
+        await run_blocking(self.qdrant.close)

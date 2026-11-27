@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import time
 from collections.abc import Mapping
 from datetime import UTC, datetime
@@ -16,6 +15,7 @@ from qdrant_client.models import Distance, PointStruct, VectorParams
 from config import settings
 from feeds.availability import fetch_error, record_fetch, register_catalog
 from feeds.provenance import ingestion_timestamps, provenance_fields
+from feeds.thread_work import run_blocking
 from pipeline import (
     ExtractionConfigError,
     ExtractionTransientError,
@@ -201,11 +201,11 @@ class RSSCollector:
             return
 
         enable_hybrid: bool = getattr(settings, "enable_hybrid", False)
-        collections = await asyncio.to_thread(
+        collections = await run_blocking(
             lambda: [c.name for c in self.qdrant.get_collections().collections]
         )
         if settings.qdrant_collection not in collections:
-            await asyncio.to_thread(
+            await run_blocking(
                 self.qdrant.create_collection,
                 collection_name=settings.qdrant_collection,
                 vectors_config=VectorParams(
@@ -216,7 +216,7 @@ class RSSCollector:
             log.info("qdrant_collection_created", collection=settings.qdrant_collection)
         else:
             # Collection exists — validate schema before any write
-            info = await asyncio.to_thread(
+            info = await run_blocking(
                 self.qdrant.get_collection,
                 settings.qdrant_collection,
             )
@@ -293,7 +293,7 @@ class RSSCollector:
 
             # Deduplicate — a transient Qdrant fault must not abandon the accumulated batch.
             try:
-                existing = await asyncio.to_thread(
+                existing = await run_blocking(
                     self.qdrant.retrieve,
                     collection_name=settings.qdrant_collection,
                     ids=[point_id],
@@ -367,7 +367,7 @@ class RSSCollector:
             ingested += 1
 
         if points:
-            await asyncio.to_thread(
+            await run_blocking(
                 self.qdrant.upsert,
                 collection_name=settings.qdrant_collection,
                 points=points,
@@ -399,4 +399,4 @@ class RSSCollector:
         log.info("rss_collection_finished", total_new=total, elapsed_seconds=elapsed)
 
     async def close(self) -> None:
-        await asyncio.to_thread(self.qdrant.close)
+        await run_blocking(self.qdrant.close)

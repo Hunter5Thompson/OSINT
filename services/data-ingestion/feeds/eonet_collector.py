@@ -7,7 +7,6 @@ updates refresh the existing source Location without creating duplicate Events.
 
 from __future__ import annotations
 
-import asyncio
 import math
 from collections.abc import Mapping
 from datetime import UTC, datetime
@@ -18,6 +17,7 @@ from qdrant_client.models import PointStruct
 
 from feeds.base import BaseCollector
 from feeds.provenance import dataset_provenance
+from feeds.thread_work import run_blocking
 
 log = structlog.get_logger("eonet_collector")
 
@@ -179,7 +179,7 @@ class EONETCollector(BaseCollector):
             description = f"{event['title']} - {event['category']} event"
 
             # Check if already exists in Qdrant
-            existing = await asyncio.to_thread(
+            existing = await run_blocking(
                 self.qdrant.retrieve,
                 collection_name=self.settings.qdrant_collection,
                 ids=[point_id],

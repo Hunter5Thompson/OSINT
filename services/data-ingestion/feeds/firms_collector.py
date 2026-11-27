@@ -15,6 +15,7 @@ from qdrant_client.models import PointStruct
 
 from config import Settings
 from feeds.base import BaseCollector
+from feeds.thread_work import run_blocking
 from graph_integrity.spatial_normalizer import (
     RawLocationIdentity,
     SpatialNormalizationIndex,
@@ -122,7 +123,7 @@ class FIRMSCollector(BaseCollector):
 
     async def _dedup_check(self, point_id: int, legacy_ids: tuple[int, ...] = ()) -> bool:
         """One database lookup covers canonical and retained legacy identities."""
-        existing = await asyncio.to_thread(
+        existing = await run_blocking(
             self.qdrant.retrieve,
             collection_name=self.settings.qdrant_collection,
             ids=list(dict.fromkeys((point_id, *legacy_ids))),
