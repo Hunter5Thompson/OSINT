@@ -7,8 +7,12 @@ Reviews enthalten die Prüfbelege. Neue Sourcechecks schließen Merge, Release,
 Datenverifikation oder menschliche Abnahme nicht automatisch.
 
 **Architekturauftrag vom 27.11.2026.** Der [Umsetzungsplan v3](docs/plans/2026-11-27-architecture-implementation.md)
-enthält Reihenfolge, Abnahmekriterien und Freigaben. Paket 1 beginnt mit
-Regressionstests für das GDELT-Journal und den Wiederanlauf.
+enthält Reihenfolge, Abnahmekriterien und Freigaben. Der lokale
+[Umsetzungs- und Prüfbericht](docs/reviews/2026-11-27-architecture-implementation.md)
+dokumentiert Journal, Scheduler, Intelligence, Viewer und Chronik.
+Das [GDELT-Runbook](docs/operations/gdelt-journal.md) beschreibt Start,
+Übernahme, Restore und Diagnose. Die Zusammenführung der Chronik-Abfragelogik
+bleibt nach grüner Vertragsmatrix ein Backlogpunkt.
 
 Folgearbeit 06.11.2026: [Notebook-Originalpassagen im Lagebericht](docs/implementation/2026-11-06-notebook-depth.md)
 bindet die 84 ausgewählten neuen Quellen über ein unveränderliches Archiv ein.
