@@ -157,3 +157,29 @@ async def test_bootstrap_with_inventory_only_queues_the_missing_store(tmp_path):
     assert await journal.get_store_state(SLICE, "neo4j") == "done"
     assert await journal.list_pending("neo4j") == []
     assert await journal.list_pending("qdrant") == [SLICE]
+
+
+async def test_projection_quarantine_exposes_failure_until_targeted_retry(tmp_path, monkeypatch):
+    import json
+    from types import SimpleNamespace
+
+    from gdelt_raw import state as state_module
+    from gdelt_raw.recovery import replay_pending
+
+    journal = state()
+    await journal.add_pending("neo4j", SLICE)
+    clock = [1000.0]
+    monkeypatch.setattr(state_module, "time", lambda: clock[0])
+    neo4j = SimpleNamespace(write_from_parquet=AsyncMock())
+    qdrant = SimpleNamespace(upsert_from_parquet=AsyncMock())
+    for _ in range(5):
+        await replay_pending(
+            journal, parquet_base=tmp_path, neo4j_writer=neo4j, qdrant_writer=qdrant,
+        )
+        clock[0] += 86400
+    assert await journal.list_pending("neo4j") == []
+    detail = await journal.r.hget("gdelt:quarantine:neo4j", SLICE)
+    assert json.loads(detail) == {"reason": f"missing Parquet for neo4j/{SLICE}", "attempts": 5}
+    assert await journal.retry_quarantined("neo4j", SLICE)
+    assert await journal.due_projections("neo4j", 10) == [SLICE]
+    assert not await journal.retry_quarantined("neo4j", SLICE)
