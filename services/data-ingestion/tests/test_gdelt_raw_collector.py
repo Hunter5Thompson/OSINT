@@ -15,6 +15,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 
+@pytest.fixture(autouse=True)
+def configure_journal_url(monkeypatch):
+    monkeypatch.setenv("GDELT_JOURNAL_REDIS_URL", "redis://journal.example/0")
+
+
 async def test_run_once_uses_project_qdrant_collection():
     """Regression: run_once must pass project-level settings.qdrant_collection
     to QdrantWriter, NOT the GDELTSettings local rebind (which has no such field).
@@ -32,7 +37,7 @@ async def test_run_once_uses_project_qdrant_collection():
             pass
 
     fake_redis = AsyncMock()
-    fake_state = MagicMock()
+    fake_state = MagicMock(journal_phase=AsyncMock(return_value="ready"))
 
     fake_neo4j = MagicMock(ensure_schema=AsyncMock())
     fake_neo4j.close = AsyncMock()
@@ -97,7 +102,9 @@ async def test_run_once_passes_gdelt_parquet_path_to_run_forward():
 
     with (
         patch("gdelt_raw.clients.aioredis.from_url", return_value=AsyncMock()),
-        patch("gdelt_raw.clients.GDELTState", return_value=MagicMock()),
+        patch("gdelt_raw.clients.GDELTState", return_value=MagicMock(
+            journal_phase=AsyncMock(return_value="ready"),
+        )),
         patch("gdelt_raw.clients.Neo4jWriter", return_value=fake_neo4j),
         patch("gdelt_raw.clients.AsyncQdrantClient", return_value=MagicMock()),
         patch("gdelt_raw.clients.QdrantWriter", FakeQdrantWriter),
@@ -131,7 +138,9 @@ async def test_run_once_closes_all_owned_clients_when_forward_fails():
 
     with (
         patch("gdelt_raw.clients.aioredis.from_url", return_value=fake_redis),
-        patch("gdelt_raw.clients.GDELTState", return_value=MagicMock()),
+        patch("gdelt_raw.clients.GDELTState", return_value=MagicMock(
+            journal_phase=AsyncMock(return_value="ready"),
+        )),
         patch("gdelt_raw.clients.Neo4jWriter", return_value=fake_neo4j),
         patch("gdelt_raw.clients.AsyncQdrantClient", return_value=MagicMock()),
         patch("gdelt_raw.clients.QdrantWriter", return_value=fake_qdrant),
@@ -162,7 +171,9 @@ async def test_run_once_passes_active_spatial_index_to_gdelt_writer():
             "gdelt_raw.clients.aioredis.from_url",
             return_value=MagicMock(aclose=AsyncMock()),
         ),
-        patch("gdelt_raw.clients.GDELTState", return_value=MagicMock()),
+        patch("gdelt_raw.clients.GDELTState", return_value=MagicMock(
+            journal_phase=AsyncMock(return_value="ready"),
+        )),
         patch("gdelt_raw.clients.Neo4jWriter", neo4j_writer),
         patch("gdelt_raw.clients.AsyncQdrantClient", return_value=MagicMock()),
         patch("gdelt_raw.clients.QdrantWriter", qdrant_writer),
@@ -197,7 +208,9 @@ async def test_run_once_ensures_neo4j_schema_before_forward():
 
     with (
         patch("gdelt_raw.clients.aioredis.from_url", return_value=AsyncMock()),
-        patch("gdelt_raw.clients.GDELTState", return_value=MagicMock()),
+        patch("gdelt_raw.clients.GDELTState", return_value=MagicMock(
+            journal_phase=AsyncMock(return_value="ready"),
+        )),
         patch("gdelt_raw.clients.Neo4jWriter", return_value=fake_neo4j),
         patch("gdelt_raw.clients.AsyncQdrantClient", return_value=MagicMock()),
         patch("gdelt_raw.clients.QdrantWriter", return_value=fake_qdrant),

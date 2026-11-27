@@ -5,6 +5,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 
+@pytest.fixture(autouse=True)
+def configure_journal_url(monkeypatch):
+    monkeypatch.setenv("GDELT_JOURNAL_REDIS_URL", "redis://journal.example/0")
+
+
 @pytest.mark.asyncio
 async def test_close_clients_releases_neo4j_qdrant_and_redis() -> None:
     from gdelt_raw.clients import GDELTClients

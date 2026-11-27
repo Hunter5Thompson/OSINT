@@ -1,0 +1,159 @@
+"""Journal startup, migration, fencing and retention contracts."""
+
+from datetime import datetime
+from unittest.mock import AsyncMock
+
+import fakeredis.aioredis
+import pytest
+
+from gdelt_raw import backfill, journal_admin, journal_retention
+from gdelt_raw.backfill import BackfillQueue
+from gdelt_raw.journal_admin import bootstrap_journal, restore_journal, snapshot_journal
+from gdelt_raw.run import _entries_from_base, initialize_backfill, run_forward
+from gdelt_raw.state import JOURNAL_META, PROJECTIONS, GDELTState, JournalNotReadyError
+
+INITIAL = "20260425000000"
+SLICE = "20260425001500"
+
+
+def state():
+    redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    redis.info = AsyncMock(return_value={"maxmemory": 100, "used_memory": 60})
+    return GDELTState(redis)
+
+
+async def test_empty_journal_blocks_start_before_writes(tmp_path, monkeypatch):
+    journal = state()
+    read = AsyncMock()
+    monkeypatch.setattr("gdelt_raw.run.fetch_lastupdate", read)
+    with pytest.raises(JournalNotReadyError):
+        await run_forward(journal, None, None, tmp_path)
+    read.assert_not_awaited()
+    assert await journal.get_last_slice("parquet") is None
+    assert await journal.r.dbsize() == 0
+
+
+async def test_initial_catchup_uses_bounded_batches_from_imported_cursor(tmp_path, monkeypatch):
+    journal = state()
+    await bootstrap_journal(journal, INITIAL)
+    latest = "20260425030000"
+    monkeypatch.setattr("gdelt_raw.run.fetch_lastupdate", AsyncMock(
+        return_value=_entries_from_base(latest),
+    ))
+    monkeypatch.setattr("gdelt_raw.run.replay_pending", AsyncMock())
+    processed = []
+
+    async def process(entries, **kwargs):
+        sid = entries[0].slice_id
+        processed.append(sid)
+        await journal.advance_last_slice("parquet", sid)
+
+    monkeypatch.setattr("gdelt_raw.run.run_forward_slice", process)
+    await run_forward(journal, None, None, tmp_path)
+    assert len(processed) == 8
+    assert processed[0] == SLICE
+    assert await journal.journal_phase() == "catchup"
+    await run_forward(journal, None, None, tmp_path)
+    assert len(set(processed)) == len(processed) == 12
+    assert processed[-1] == latest
+    assert await journal.journal_phase() == "ready"
+
+
+async def test_interrupted_legacy_import_keeps_identity_and_can_be_retried(tmp_path, monkeypatch):
+    original, target = state(), state()
+    await original.set_last_slice("parquet", INITIAL)
+    await original.r.zadd("gdelt:pending:qdrant", {SLICE: int(SLICE)})
+    await original.r.set("gdelt:backfill:job-a:total", "2")
+    await original.r.set("gdelt:backfill:job-a:state", "done")
+    await original.r.sadd("gdelt:backfill:job-a:done", SLICE)
+    await original.r.set("cache:sentinel", "preserved")
+    output = tmp_path / "legacy.json"
+    await snapshot_journal(original.r, output, legacy=True)
+    queue_value = journal_admin._queue_value
+    calls = 0
+
+    def interrupt(pipe, key, entry):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise KeyboardInterrupt("fixture interruption")
+        queue_value(pipe, key, entry)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(journal_admin, "_queue_value", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            await restore_journal(target, output)
+    with pytest.raises(JournalNotReadyError):
+        await target.journal_phase()
+    result = await restore_journal(target, output)
+    assert result["restored"] < result["keys"]
+    assert (await restore_journal(target, output))["restored"] == 0
+    assert await target.journal_phase() == "catchup"
+    assert await target.due_projections("qdrant", 10) == [SLICE]
+    assert await target.r.zrange("gdelt:backfill:job-a:pending", 0, -1) == [SLICE]
+    assert await BackfillQueue(target, "job-a").status() == "needs_reconciliation"
+    assert not await target.r.exists("cache:sentinel")
+    assert await original.r.get("cache:sentinel") == "preserved"
+
+
+async def test_expired_backfill_claim_is_fenced(monkeypatch):
+    journal = state()
+    start = datetime(2026, 4, 25, 0, 15)
+    await initialize_backfill(journal, job_id="lease", start=start, end=start)
+    clock = [10.0]
+    monkeypatch.setattr(backfill, "time", lambda: clock[0])
+    queue = BackfillQueue(journal, "lease")
+    sid, previous = await queue.claim(5)
+    assert await queue.claim(5) is None
+    clock[0] += 6
+    recovered, current = await queue.claim(5)
+    assert sid == recovered == SLICE
+    assert not await queue.finish(sid, previous, error="stale result")
+    assert await queue.finish(sid, current)
+    assert await queue.status() == "done"
+
+
+async def test_retention_preserves_open_job_references(monkeypatch):
+    journal = state()
+    await bootstrap_journal(journal, INITIAL)
+    await journal.r.hset(JOURNAL_META, "phase", "ready")
+    await journal.commit_slice(SLICE, advance=True, recovered=True)
+    for store in PROJECTIONS:
+        token = await journal.claim_projection(store, SLICE, 60)
+        assert await journal.finish_projection(store, SLICE, token)
+    start = datetime(2026, 4, 25, 0, 15)
+    await initialize_backfill(journal, job_id="retain", start=start, end=start)
+    monkeypatch.setattr(journal_retention, "time", lambda: backfill.time() + 91 * 86400)
+    assert await journal_retention.compact_journal(journal, batch_size=100) == {
+        "slices": 0, "jobs": 0,
+    }
+    queue = BackfillQueue(journal, "retain")
+    sid, token = await queue.claim(60)
+    assert await queue.finish(sid, token)
+    assert await journal_retention.compact_journal(journal, batch_size=100) == {
+        "slices": 1, "jobs": 1,
+    }
+    assert await journal.is_slice_fully_done(SLICE)
+    assert await queue.status() == "done"
+    assert await queue.requeue_failed() == 0
+    assert not await journal.r.exists(f"gdelt:slice:{SLICE}:qdrant")
+    await journal.commit_slice(SLICE, advance=False, recovered=True)
+    assert not await journal.list_pending("qdrant")
+
+
+async def test_bootstrap_with_inventory_only_queues_the_missing_store(tmp_path):
+    import json
+
+    journal = state()
+    inventory = tmp_path / "inventory.jsonl"
+    inventory.write_text(json.dumps({
+        "slice": SLICE, "state": "missing_projections", "missing": {
+            "neo4j": {"events": 0, "documents": 0, "mentions": 0},
+            "qdrant": {"points": 1},
+        },
+    }) + "\n")
+    await bootstrap_journal(journal, INITIAL, inventory=inventory)
+    assert await journal.get_last_slice("parquet") == INITIAL
+    assert await journal.get_store_state(SLICE, "neo4j") == "done"
+    assert await journal.list_pending("neo4j") == []
+    assert await journal.list_pending("qdrant") == [SLICE]

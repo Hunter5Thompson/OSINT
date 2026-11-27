@@ -3,17 +3,21 @@
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import tempfile
 import zipfile
 from collections.abc import Iterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from itertools import count, islice
 from pathlib import Path
 
 import httpx
 import polars as pl
 import structlog
 
+from gdelt_raw.backfill import BackfillQueue
 from gdelt_raw.config import get_settings
 from gdelt_raw.downloader import (
     LastUpdateEntry,
@@ -22,9 +26,12 @@ from gdelt_raw.downloader import (
 )
 from gdelt_raw.filter import FilterResult, apply_filters
 from gdelt_raw.parser import parse_events, parse_gkg, parse_mentions
-from gdelt_raw.recovery import replay_pending
-from gdelt_raw.state import GDELTState
-from gdelt_raw.writers.parquet_writer import write_stream_parquet
+from gdelt_raw.recovery import apply_projection, replay_pending
+from gdelt_raw.state import JOURNAL_META, STREAMS, GDELTState
+from gdelt_raw.writers.parquet_writer import (
+    confirm_published_slice,
+    write_stream_parquet,
+)
 
 log = structlog.get_logger(__name__)
 
@@ -76,6 +83,22 @@ async def _extract_and_parse(
     )
 
 
+@asynccontextmanager
+async def _publish_lock(parquet_base: Path, slice_id: str):
+    # Shard local filesystem locks to keep their number bounded. The protected
+    # section performs only local writes, never awaits external services.
+    directory = parquet_base / ".publish-locks"
+    directory.mkdir(parents=True, exist_ok=True)
+    with (directory / str(int(slice_id) % 127)).open("ab") as file:
+        while True:
+            try:
+                fcntl.flock(file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                await asyncio.sleep(0.05)
+        yield
+
+
 async def _filter_and_write_parquet(
     parsed: ParsedSlice, slice_id: str, *,
     state: GDELTState, parquet_base: Path,
@@ -102,13 +125,15 @@ async def _filter_and_write_parquet(
                     else None,
     }
     date = _slice_date(slice_id)
-    for stream, df in canonical.items():
-        if df is None:
-            await state.set_stream_parquet(slice_id, stream, "failed")
-            continue
-        write_stream_parquet(df, base_path=parquet_base, stream=stream,
-                             date=date, slice_id=slice_id)
-        await state.set_stream_parquet(slice_id, stream, "done")
+    async with _publish_lock(parquet_base, slice_id):
+        complete = confirm_published_slice(parquet_base, slice_id)
+        if not complete and all(df is not None for df in canonical.values()):
+            for stream, df in canonical.items():
+                write_stream_parquet(df, base_path=parquet_base, stream=stream,
+                                     date=date, slice_id=slice_id)
+            complete = True
+    for stream in STREAMS:
+        await state.set_stream_parquet(slice_id, stream, "done" if complete else "failed")
     return fr
 
 
@@ -121,82 +146,107 @@ async def run_forward_slice(
     qdrant_writer,
     tmp_dir: Path,
     verify_md5: bool = True,
+    advance: bool = True,
 ) -> None:
     slice_id = entries[0].slice_id
-    date = _slice_date(slice_id)
     log.info("gdelt_forward_start", slice=slice_id, verify_md5=verify_md5)
 
     work = tmp_dir / slice_id
     work.mkdir(parents=True, exist_ok=True)
 
-    parsed = await _extract_and_parse(entries, work, verify_md5=verify_md5)
-    await _filter_and_write_parquet(parsed, slice_id, state=state,
-                                    parquet_base=parquet_base)
-
-    # Advance parquet last_slice as soon as ALL 3 streams are persisted.
-    # Truth-layer progress is INDEPENDENT of Neo4j/Qdrant outcomes — otherwise
-    # a down Qdrant would cause forward() to re-download the same slice forever.
-    parquet_states = [
-        await state.get_stream_parquet(slice_id, s)
-        for s in ("events", "mentions", "gkg")
-    ]
-    if all(s == "done" for s in parquet_states):
-        await state.advance_last_slice("parquet", slice_id)
+    if confirm_published_slice(parquet_base, slice_id):
+        await state.commit_slice(slice_id, advance=advance, recovered=True)
     else:
-        stream_state = dict(zip(("events", "mentions", "gkg"), parquet_states, strict=True))
-        log.error("gdelt_slice_incomplete", slice=slice_id, streams=stream_state)
-        raise GDELTSliceIncompleteError(
-            f"incomplete GDELT slice {slice_id}: parquet stream states={stream_state}"
-        )
+        parsed = await _extract_and_parse(entries, work, verify_md5=verify_md5)
+        await _filter_and_write_parquet(parsed, slice_id, state=state,
+                                        parquet_base=parquet_base)
+        parquet_states = {s: await state.get_stream_parquet(slice_id, s) for s in STREAMS}
+        if any(value != "done" for value in parquet_states.values()):
+            log.error("gdelt_slice_incomplete", slice=slice_id, streams=parquet_states)
+            raise GDELTSliceIncompleteError(
+                f"incomplete GDELT slice {slice_id}: parquet stream states={parquet_states}"
+            )
+        await state.commit_slice(slice_id, advance=advance)
 
-    # Neo4j — write-ahead intent: enqueue BEFORE the write so a hard kill
-    # (SIGKILL/OOM) mid-write still leaves the slice in pending for
-    # replay_pending. remove_pending only on confirmed success (WP-10).
-    await state.add_pending("neo4j", slice_id)
-    try:
-        await neo4j_writer.write_from_parquet(parquet_base, slice_id, date)
-        await state.set_store_state(slice_id, "neo4j", "done")
-        await state.advance_last_slice("neo4j", slice_id)
-        await state.remove_pending("neo4j", slice_id)
-    except Exception as e:
-        log.error("gdelt_neo4j_write_failed", slice=slice_id, error=str(e))
-        await state.set_store_state(slice_id, "neo4j", f"failed:{e}")
-        # slice stays in pending (already enqueued) for replay_pending
-
-    # Qdrant — INDEPENDENT of Neo4j outcome; same write-ahead intent.
-    await state.add_pending("qdrant", slice_id)
-    try:
-        await qdrant_writer.upsert_from_parquet(parquet_base, slice_id, date)
-        await state.set_store_state(slice_id, "qdrant", "done")
-        await state.advance_last_slice("qdrant", slice_id)
-        await state.remove_pending("qdrant", slice_id)
-    except Exception as e:
-        log.error("gdelt_qdrant_write_failed", slice=slice_id, error=str(e))
-        await state.set_store_state(slice_id, "qdrant", "pending_embed")
-        # slice stays in pending (already enqueued) for replay_pending
+    await apply_projection(
+        state, "neo4j", slice_id, parquet_base=parquet_base,
+        write=neo4j_writer.write_from_parquet, verify_files=False,
+    )
+    await apply_projection(
+        state, "qdrant", slice_id, parquet_base=parquet_base,
+        write=qdrant_writer.upsert_from_parquet, verify_files=False,
+    )
 
     log.info("gdelt_forward_done", slice=slice_id)
 
 
+async def recover_published_slices(
+    state: GDELTState, parquet_base: Path, after: str,
+) -> None:
+    """Recover durable publications in the open cursor interval before catch-up."""
+    oldest_date = f"date={_slice_date(after)}"
+    for partition in sorted((parquet_base / "events").glob("date=*")):
+        if partition.name < oldest_date:
+            continue
+        for file in sorted(partition.glob("*.parquet")):
+            sid = file.stem
+            if len(sid) != 14 or not sid.isascii() or not sid.isdigit() or sid <= after:
+                continue
+            if await state.is_slice_fully_done(sid):
+                continue
+            async with _publish_lock(parquet_base, sid):
+                complete = confirm_published_slice(parquet_base, sid)
+            if complete:
+                await state.commit_slice(sid, advance=False, recovered=True)
+
+
 async def run_forward(state: GDELTState, neo4j_writer, qdrant_writer,
                      parquet_base: Path) -> None:
-    """Entry point called by scheduler."""
-    await replay_pending(state, parquet_base=parquet_base,
-                         neo4j_writer=neo4j_writer, qdrant_writer=qdrant_writer)
-
-    entries = await fetch_lastupdate()
-    by_slice: dict[str, list[LastUpdateEntry]] = {}
-    for e in entries:
-        by_slice.setdefault(e.slice_id, []).append(e)
-
-    latest_slice = max(by_slice.keys())
-    last_done = await state.get_last_slice("parquet")
-    if last_done is not None and last_done >= latest_slice:
-        log.info("gdelt_no_new_slice", latest=latest_slice)
-        return
-
+    """Entry point called by scheduler and the CLI."""
     settings = get_settings()
-    todo = _forward_slice_ids(last_done, latest_slice, settings.forward_max_catchup_slices)
+    phase = await state.journal_phase()
+    await state.memory_status()
+    last_done = await state.get_last_slice("parquet")
+    if last_done is not None:
+        async with asyncio.timeout(settings.forward_timeout_seconds):
+            await recover_published_slices(state, parquet_base, last_done)
+    try:
+        async with asyncio.timeout(settings.scheduled_replay_timeout_seconds):
+            await replay_pending(state, parquet_base=parquet_base,
+                                 neo4j_writer=neo4j_writer, qdrant_writer=qdrant_writer)
+    except TimeoutError:
+        log.warning("gdelt_scheduled_replay_budget_exhausted")
+    async with asyncio.timeout(settings.forward_timeout_seconds):
+        await _forward_tick(state, neo4j_writer, qdrant_writer, parquet_base, phase, last_done)
+    if phase == "ready":
+        try:
+            async with asyncio.timeout(settings.automatic_backfill_budget_seconds):
+                await resume_active_backfill(state, neo4j_writer, qdrant_writer, parquet_base)
+        except TimeoutError:
+            log.warning("gdelt_automatic_backfill_budget_exhausted")
+
+
+async def _forward_tick(
+    state: GDELTState, neo4j_writer, qdrant_writer, parquet_base: Path,
+    phase: str, last_done: str | None,
+) -> None:
+    by_slice: dict[str, list[LastUpdateEntry]] = {}
+    for entry in await fetch_lastupdate():
+        by_slice.setdefault(entry.slice_id, []).append(entry)
+    latest_slice = max(by_slice)
+    settings = get_settings()
+    limit = settings.forward_max_catchup_slices
+    target = latest_slice
+    if phase == "catchup":
+        if last_done is None:
+            raise RuntimeError("GDELT catch-up has no confirmed lower bound")
+        await state.r.hsetnx(JOURNAL_META, "catchup_target", latest_slice)
+        target = await state.r.hget(JOURNAL_META, "catchup_target")
+        fmt = "%Y%m%d%H%M%S"
+        start = datetime.strptime(last_done, fmt) + timedelta(minutes=15)
+        todo = islice(enumerate_slices_for_range(start, datetime.strptime(target, fmt)), limit)
+    else:
+        todo = _forward_slice_ids(last_done, latest_slice, limit)
     # lastupdate.txt announces a slice minutes before its files exist, so walk
     # oldest -> newest and stop at the first unpublished one without advancing
     # state; the next tick resumes there. A slice still missing well behind the
@@ -218,6 +268,9 @@ async def run_forward(state: GDELTState, neo4j_writer, qdrant_writer,
                             >= settings.forward_missing_grace_slices):
                         log.warning("gdelt_slice_missing_skipped", slice=sid,
                                     url=str(exc.request.url), latest=latest_slice)
+                        if phase == "catchup":
+                            await state.r.hset("gdelt:journal:skipped", sid, "upstream_404")
+                            await state.advance_last_slice("parquet", sid)
                         continue
                     log.warning(
                         "gdelt_latest_slice_unavailable",
@@ -227,6 +280,9 @@ async def run_forward(state: GDELTState, neo4j_writer, qdrant_writer,
                     )
                     return
                 raise
+    if phase == "catchup" and (await state.get_last_slice("parquet")) >= target:
+        await state.r.hset(JOURNAL_META, "phase", "ready")
+        log.info("gdelt_journal_catchup_complete", target=target)
 
 
 def _slices_between(older: str, newer: str) -> int:
@@ -279,62 +335,14 @@ class BackfillJob:
     total: int
 
 
-def _bf_key(job_id: str, suffix: str) -> str:
-    return f"gdelt:backfill:{job_id}:{suffix}"
-
-
 async def initialize_backfill(
     state: GDELTState, *, job_id: str, start: datetime, end: datetime,
 ) -> BackfillJob:
-    """Idempotent: re-running only adds slices not already done/failed/pending."""
+    if end < start:
+        raise ValueError("backfill end precedes start")
     slice_ids = list(enumerate_slices_for_range(start, end))
-    done = await state.r.smembers(_bf_key(job_id, "done"))
-    failed = await state.r.smembers(_bf_key(job_id, "failed"))
-    # Pending = slice_ids - done - failed (failed stays until resume)
-    to_enqueue = [s for s in slice_ids if s not in done and s not in failed]
-    if to_enqueue:
-        await state.r.zadd(
-            _bf_key(job_id, "pending"),
-            {s: int(s) for s in to_enqueue},
-        )
-    await state.r.set(_bf_key(job_id, "state"), "running")
-    await state.r.set(_bf_key(job_id, "total"), str(len(slice_ids)))
-    return BackfillJob(job_id=job_id, total=len(slice_ids))
-
-
-async def pop_next_pending(state: GDELTState, job_id: str) -> str | None:
-    """ZPOPMIN (single-slice atomic pop) — returns slice_id or None if empty."""
-    res = await state.r.zpopmin(_bf_key(job_id, "pending"), 1)
-    if not res:
-        return None
-    slice_id, _ = res[0]
-    return slice_id
-
-
-async def mark_slice_done(state: GDELTState, job_id: str, slice_id: str) -> None:
-    await state.r.srem(_bf_key(job_id, "failed"), slice_id)
-    await state.r.zrem(_bf_key(job_id, "pending"), slice_id)
-    await state.r.sadd(_bf_key(job_id, "done"), slice_id)
-
-
-async def mark_slice_failed(
-    state: GDELTState, job_id: str, slice_id: str, reason: str,
-) -> None:
-    await state.r.zrem(_bf_key(job_id, "pending"), slice_id)
-    await state.r.sadd(_bf_key(job_id, "failed"), slice_id)
-    await state.r.set(_bf_key(job_id, f"failed:{slice_id}:reason"), reason)
-
-
-async def resume_backfill_pending(state: GDELTState, job_id: str) -> int:
-    """Move all failed slices back into pending; returns re-enqueued count."""
-    failed = await state.r.smembers(_bf_key(job_id, "failed"))
-    if failed:
-        await state.r.zadd(
-            _bf_key(job_id, "pending"),
-            {s: int(s) for s in failed},
-        )
-        await state.r.delete(_bf_key(job_id, "failed"))
-    return len(failed)
+    total = await BackfillQueue(state, job_id).initialize(slice_ids)
+    return BackfillJob(job_id=job_id, total=total)
 
 
 async def run_backfill(
@@ -342,36 +350,81 @@ async def run_backfill(
     state: GDELTState, neo4j_writer, qdrant_writer,
     parquet_base: Path, job_id: str, parallel: int = 4,
 ) -> None:
-    """Backfill a date range. Resumable: pending/done/failed sets in Redis."""
+    await state.journal_phase(ready_only=True)
+    if await state.memory_status() >= 0.85:
+        raise RuntimeError("Journal memory is critical. New backfill jobs are deferred.")
     job = await initialize_backfill(state, job_id=job_id, start=start, end=end)
     log.info("gdelt_backfill_start", job_id=job_id, total=job.total)
+    await process_backfill(
+        job_id, state=state, neo4j_writer=neo4j_writer, qdrant_writer=qdrant_writer,
+        parquet_base=parquet_base, parallel=parallel,
+    )
 
-    sem = asyncio.Semaphore(parallel)
 
-    async def _worker():
-        while True:
-            sid = await pop_next_pending(state, job_id)
-            if sid is None:
+async def process_backfill(
+    job_id: str, *, state: GDELTState, neo4j_writer, qdrant_writer,
+    parquet_base: Path, parallel: int, limit: int | None = None,
+) -> str:
+    if parallel < 1:
+        raise ValueError("backfill parallelism must be positive")
+    queue = BackfillQueue(state, job_id)
+    timeout = get_settings().backfill_slice_timeout_seconds
+    slots = count() if limit is None else iter(range(limit))
+
+    async def worker():
+        for _ in slots:
+            claim = await queue.claim(timeout + 60)
+            if claim is None:
                 return
-            # Skip if already complete (fully-done predicate covers re-runs)
-            if await state.is_slice_fully_done(sid):
-                await mark_slice_done(state, job_id, sid)
-                continue
-            async with sem:
-                entries = _entries_from_base(sid)
-                with tempfile.TemporaryDirectory() as tmp:
-                    try:
-                        # Historical slices: no lastupdate -> no MD5 -> verify_md5=False
-                        await run_forward_slice(
-                            entries, state=state, parquet_base=parquet_base,
-                            neo4j_writer=neo4j_writer, qdrant_writer=qdrant_writer,
-                            tmp_dir=Path(tmp), verify_md5=False,
-                        )
-                        await mark_slice_done(state, job_id, sid)
-                    except Exception as e:
-                        log.error("backfill_slice_failed", slice=sid, error=str(e))
-                        await mark_slice_failed(state, job_id, sid, reason=str(e))
+            sid, token = claim
+            error = ""
+            try:
+                async with asyncio.timeout(timeout):
+                    if not await state.is_slice_fully_done(sid):
+                        with tempfile.TemporaryDirectory() as tmp:
+                            await run_forward_slice(
+                                _entries_from_base(sid), state=state, parquet_base=parquet_base,
+                                neo4j_writer=neo4j_writer, qdrant_writer=qdrant_writer,
+                                tmp_dir=Path(tmp), verify_md5=False, advance=False,
+                            )
+                    if not await state.is_slice_fully_done(sid):
+                        states = {
+                            store: await state.get_store_state(sid, store)
+                            for store in ("neo4j", "qdrant")
+                        }
+                        error = f"unconfirmed projections: {states}"
+            except Exception as exc:
+                error = str(exc) or type(exc).__name__
+            if error:
+                log.error("gdelt_backfill_slice_failed", job_id=job_id, slice=sid, error=error)
+            await queue.finish(sid, token, error=error)
 
-    await asyncio.gather(*[_worker() for _ in range(parallel)])
-    await state.r.set(_bf_key(job_id, "state"), "done")
-    log.info("gdelt_backfill_done", job_id=job_id)
+    workers = [asyncio.create_task(worker()) for _ in range(parallel)]
+    try:
+        await asyncio.gather(*workers)
+    finally:
+        for task in workers:
+            task.cancel()
+        await asyncio.gather(*workers, return_exceptions=True)
+    status = await queue.status()
+    log.info("gdelt_backfill_status", job_id=job_id, status=status)
+    return status
+
+
+async def resume_active_backfill(
+    state: GDELTState, neo4j_writer, qdrant_writer, parquet_base: Path,
+) -> None:
+    """Reclaim due work from one already authorized job per scheduler tick."""
+    settings = get_settings()
+    async for key in state.r.scan_iter(match="gdelt:backfill:*:state", count=100):
+        if await state.r.get(key) != "running":
+            continue
+        job_id = key.removeprefix("gdelt:backfill:").removesuffix(":state")
+        queue = BackfillQueue(state, job_id)
+        if await queue.has_due():
+            await process_backfill(
+                job_id, state=state, neo4j_writer=neo4j_writer, qdrant_writer=qdrant_writer,
+                parquet_base=parquet_base, parallel=settings.backfill_parallel_slices,
+                limit=settings.automatic_backfill_batch_size,
+            )
+            return
