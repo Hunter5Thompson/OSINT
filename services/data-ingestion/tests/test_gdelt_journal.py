@@ -1,9 +1,10 @@
 """Journal startup, migration, fencing and retention contracts."""
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from unittest.mock import AsyncMock
 
 import fakeredis.aioredis
+import httpx
 import pytest
 
 from gdelt_raw import backfill, journal_admin, journal_retention
@@ -56,6 +57,51 @@ async def test_initial_catchup_uses_bounded_batches_from_imported_cursor(tmp_pat
     await run_forward(journal, None, None, tmp_path)
     assert len(set(processed)) == len(processed) == 12
     assert processed[-1] == latest
+    assert await journal.journal_phase() == "ready"
+
+
+async def test_catchup_keeps_newly_published_slices_when_upstream_advances(tmp_path, monkeypatch):
+    journal = state()
+    await bootstrap_journal(journal, INITIAL)
+    initial_head, new_head = "20260425030000", "20260425060000"
+    missing = "20260425033000"
+    attempted = []
+    processed = []
+
+    async def process(entries, **kwargs):
+        sid = entries[0].slice_id
+        attempted.append(sid)
+        if sid == missing:
+            request = httpx.Request("GET", entries[0].url)
+            raise httpx.HTTPStatusError(
+                "missing upstream file", request=request,
+                response=httpx.Response(404, request=request),
+            )
+        processed.append(sid)
+        await journal.advance_last_slice("parquet", sid)
+
+    observed_heads = [initial_head, new_head, new_head, new_head]
+    monkeypatch.setattr("gdelt_raw.run.fetch_lastupdate", AsyncMock(
+        side_effect=[_entries_from_base(sid) for sid in observed_heads],
+    ))
+    monkeypatch.setattr("gdelt_raw.run.replay_pending", AsyncMock())
+    monkeypatch.setattr("gdelt_raw.run.run_forward_slice", process)
+
+    phases = []
+    for _ in observed_heads:
+        before = len(attempted)
+        await run_forward(journal, None, None, tmp_path)
+        assert len(attempted) - before <= 8
+        phases.append(await journal.journal_phase())
+
+    start = datetime(2026, 4, 25, 0, 15)
+    expected = [(start + timedelta(minutes=15 * i)).strftime("%Y%m%d%H%M%S") for i in range(24)]
+    assert attempted == expected
+    assert processed == [sid for sid in expected if sid != missing]
+    assert phases[1] == "catchup"
+    assert await journal.r.hget("gdelt:journal:skipped", missing) == "upstream_404"
+    assert await journal.r.hlen("gdelt:journal:skipped") == 1
+    assert await journal.get_last_slice("parquet") == new_head
     assert await journal.journal_phase() == "ready"
 
 

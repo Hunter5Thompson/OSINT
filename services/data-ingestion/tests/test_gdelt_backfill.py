@@ -8,7 +8,8 @@ import pytest
 
 from gdelt_raw.backfill import BackfillQueue
 from gdelt_raw.run import enumerate_slices_for_range, initialize_backfill
-from gdelt_raw.state import GDELTState, JOURNAL_META
+from gdelt_raw.state import JOURNAL_META, GDELTState
+
 
 def test_enumerate_slices_full_day():
     slices = list(enumerate_slices_for_range(

@@ -280,9 +280,16 @@ async def _forward_tick(
                     )
                     return
                 raise
-    if phase == "catchup" and (await state.get_last_slice("parquet")) >= target:
+    if phase == "catchup":
+        cursor = await state.get_last_slice("parquet")
+        if cursor < target:
+            return
+        if _slices_between(cursor, latest_slice) > limit:
+            # The regular forward window would discard the oldest part of this gap.
+            await state.r.hset(JOURNAL_META, "catchup_target", latest_slice)
+            return
         await state.r.hset(JOURNAL_META, "phase", "ready")
-        log.info("gdelt_journal_catchup_complete", target=target)
+        log.info("gdelt_journal_catchup_complete", target=target, latest=latest_slice)
 
 
 def _slices_between(older: str, newer: str) -> int:

@@ -1,87 +1,19 @@
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from fastapi.testclient import TestClient
 
-from app.main import app
 from app.models.spatial import (
     CatalogProblemCode,
     ScopeKind,
     SpatialCatalogProblem,
-    SpatialScopeTokenV1,
 )
-from app.models.timeline import ChronikExactSpatialActivationV1
-from app.services.spatial_catalog import SpatialCatalogLoader
 from app.services.spatial_filters import (
     GeoExtent,
-    LongitudeSpan,
-    ResolvedSpatialConstraint,
     compile_exact_event_query_plan,
-    compile_extent_filter,
 )
 
 W = "?t_start=2026-05-01T00:00:00Z&t_end=2026-05-02T00:00:00Z"
-
-
-@pytest.fixture
-def client():
-    return TestClient(app)
-
-
-def _catalog_filter(
-    *,
-    scope_key: str = "country:UKR",
-    catalog_revision: str = "spatial-v1-0123456789ab",
-    derivation_revision: str = "spatial-derive-v1-0123456789ab",
-    kind: ScopeKind = ScopeKind.COUNTRY,
-    extent: GeoExtent | None = None,
-):
-    token = SpatialScopeTokenV1(
-        scope_key=scope_key,
-        kind=kind,
-        catalog_revision=catalog_revision,
-        derivation_revision=derivation_revision,
-        boundary_policy="odin-reference-v1",
-        compatible_derivation_revisions=(derivation_revision,),
-    )
-    selected_extent = extent or GeoExtent(
-        kind="segments",
-        south=40,
-        north=53,
-        longitude=(LongitudeSpan(20, 41),),
-    )
-    constraint = ResolvedSpatialConstraint(
-        token=token,
-        extent=selected_extent,
-        country_scope_key=scope_key if kind is ScopeKind.COUNTRY else None,
-        admin1_scope_key=None,
-        admin2_scope_key=None,
-    )
-    return compile_extent_filter(selected_extent, constraint=constraint)
-
-
-def _exact_activation(**overrides: object) -> ChronikExactSpatialActivationV1:
-    return ChronikExactSpatialActivationV1.model_validate({
-        "lane": "event_occurrence",
-        "scope_kind": "country",
-        "catalog_revision": "spatial-v1-0123456789ab",
-        "derivation_revision": "spatial-derive-v1-0123456789ab",
-        "coverage_revision": "coverage-fixture-a",
-        "enabled": True,
-        "coverage_complete": True,
-        "index_plan_verified": True,
-        "stale_revision_ratio": 0.0,
-        **overrides,
-    })
-
-
-@pytest.fixture
-def spatial_loader():
-    loader = SpatialCatalogLoader(Path("/catalog-not-read-by-this-router-test"))
-    app.state.spatial_catalog = loader
-    return loader
 
 
 def test_events_window_returns_samples(client):
@@ -166,8 +98,9 @@ def test_window_invalid_catalog_revision_is_422_before_query(client):
 def test_scoped_event_window_echoes_catalog_token_and_distinct_accounting(
     client,
     spatial_loader,
+    catalog_filter,
 ):
-    compiled = _catalog_filter()
+    compiled = catalog_filter()
     with (
         patch(
             "app.routers.timeline.resolve_catalog_filter",
@@ -226,8 +159,9 @@ def test_scoped_event_window_echoes_catalog_token_and_distinct_accounting(
 def test_exact_event_window_uses_one_pinned_token_and_reports_mixed_coverage(
     client,
     spatial_loader,
+    catalog_filter,
 ):
-    compiled = _catalog_filter()
+    compiled = catalog_filter()
     exact = compile_exact_event_query_plan(
         compiled,
         coverage_revision="coverage-fixture-a",
@@ -311,8 +245,9 @@ def test_exact_complete_requires_lane_contract_and_zero_exclusions(
     spatial_loader,
     coverage_complete,
     expected_completeness,
+    catalog_filter,
 ):
-    compiled = _catalog_filter()
+    compiled = catalog_filter()
     exact = compile_exact_event_query_plan(
         compiled,
         coverage_revision="coverage-fixture-a",
@@ -355,10 +290,12 @@ def test_exact_complete_requires_lane_contract_and_zero_exclusions(
 def test_server_activation_selects_exact_and_emits_revisioned_metric(
     client,
     spatial_loader,
+    catalog_filter,
+    exact_activation,
 ):
-    compiled = _catalog_filter()
+    compiled = catalog_filter()
     deployment_settings = SimpleNamespace(
-        chronik_exact_spatial_activations=(_exact_activation(),),
+        chronik_exact_spatial_activations=(exact_activation(),),
         chronik_exact_max_stale_revision_ratio=0.01,
     )
     with (
@@ -407,12 +344,14 @@ def test_server_activation_selects_exact_and_emits_revisioned_metric(
 def test_new_derivation_revision_rejects_exact_and_stays_explicit_bbox(
     client,
     spatial_loader,
+    catalog_filter,
+    exact_activation,
 ):
-    compiled = _catalog_filter(
+    compiled = catalog_filter(
         derivation_revision="spatial-derive-v1-bbbbbbbbbbbb",
     )
     deployment_settings = SimpleNamespace(
-        chronik_exact_spatial_activations=(_exact_activation(),),
+        chronik_exact_spatial_activations=(exact_activation(),),
         chronik_exact_max_stale_revision_ratio=0.01,
     )
     with (
@@ -446,8 +385,9 @@ def test_new_derivation_revision_rejects_exact_and_stays_explicit_bbox(
 def test_client_cannot_enable_exact_when_server_registry_is_default_off(
     client,
     spatial_loader,
+    catalog_filter,
 ):
-    compiled = _catalog_filter()
+    compiled = catalog_filter()
     deployment_settings = SimpleNamespace(
         chronik_exact_spatial_activations=(),
         chronik_exact_max_stale_revision_ratio=0.01,
@@ -475,10 +415,12 @@ def test_client_cannot_enable_exact_when_server_registry_is_default_off(
 def test_active_exact_failure_returns_spatial_filter_unavailable_without_bbox_retry(
     client,
     spatial_loader,
+    catalog_filter,
+    exact_activation,
 ):
-    compiled = _catalog_filter()
+    compiled = catalog_filter()
     deployment_settings = SimpleNamespace(
-        chronik_exact_spatial_activations=(_exact_activation(),),
+        chronik_exact_spatial_activations=(exact_activation(),),
         chronik_exact_max_stale_revision_ratio=0.01,
     )
     with (
@@ -512,8 +454,9 @@ def test_active_exact_failure_returns_spatial_filter_unavailable_without_bbox_re
 def test_exact_accounting_violation_is_not_logged_as_a_neo4j_query_failure(
     client,
     spatial_loader,
+    catalog_filter,
 ):
-    compiled = _catalog_filter()
+    compiled = catalog_filter()
     exact = compile_exact_event_query_plan(
         compiled,
         coverage_revision="coverage-fixture-a",
@@ -558,8 +501,9 @@ def test_exact_accounting_violation_is_not_logged_as_a_neo4j_query_failure(
 def test_new_client_world_token_echoes_identity_while_using_global_query(
     client,
     spatial_loader,
+    catalog_filter,
 ):
-    compiled = _catalog_filter(
+    compiled = catalog_filter(
         scope_key="world",
         kind=ScopeKind.WORLD,
         extent=GeoExtent(kind="world"),
@@ -586,8 +530,10 @@ def test_new_client_world_token_echoes_identity_while_using_global_query(
     assert application["excluded_unlocated_count"] == 0
 
 
-def test_requested_scope_key_echoes_the_literal_reviewed_alias(client, spatial_loader):
-    compiled = _catalog_filter()
+def test_requested_scope_key_echoes_the_literal_reviewed_alias(
+    client, spatial_loader, catalog_filter,
+):
+    compiled = catalog_filter()
     with (
         patch(
             "app.routers.timeline.resolve_catalog_filter",
@@ -650,8 +596,9 @@ def test_catalog_resolution_failure_never_falls_back_to_global_query(
 def test_scoped_filter_logs_request_mode_coverage_and_latency_without_query_content(
     client,
     spatial_loader,
+    catalog_filter,
 ):
-    compiled = _catalog_filter()
+    compiled = catalog_filter()
     with (
         patch(
             "app.routers.timeline.resolve_catalog_filter",
@@ -689,8 +636,8 @@ def test_scoped_filter_logs_request_mode_coverage_and_latency_without_query_cont
     assert {"t_start", "t_end", "bbox", "query"}.isdisjoint(applied)
 
 
-def test_scoped_movement_uses_intersects_relation(client, spatial_loader):
-    compiled = _catalog_filter()
+def test_scoped_movement_uses_intersects_relation(client, spatial_loader, catalog_filter):
+    compiled = catalog_filter()
     with (
         patch(
             "app.routers.timeline.resolve_catalog_filter",

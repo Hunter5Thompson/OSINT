@@ -8,7 +8,8 @@ import structlog
 
 from gdelt_raw.downloader import LastUpdateEntry
 from gdelt_raw.run import run_forward, run_forward_slice
-from gdelt_raw.state import GDELTState, JOURNAL_META
+from gdelt_raw.state import JOURNAL_META, GDELTState
+
 
 @pytest.mark.asyncio
 async def test_parquet_written_before_external_stores(tmp_path, monkeypatch):

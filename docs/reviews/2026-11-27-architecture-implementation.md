@@ -2,9 +2,11 @@
 
 Der lokale Integrationsbranch `feat/odin-architecture-20261127` basiert auf dem
 verifizierten `origin/main` bei `e194121`. Der Umsetzungsplan und das Runbook
-liegen im Repo. Messprotokolle, isolierte Testdaten und die ausführbaren
-Messskripte liegen unter `/data/odin-architecture-tests-20261127`.
+liegen im Repo. Die GDELT-Abnahmen und die Release-Browserkonfiguration sind
+versioniert. Die ursprünglichen Messprotokolle und Intelligence-Messskripte
+liegen unter `/data/odin-architecture-tests-20261127`.
 [Umsetzungsplan v3](../plans/2026-11-27-architecture-implementation.md)
+[Abnahmen ausführen](../operations/gdelt-journal.md#abnahmen-ausführen)
 
 ## GDELT
 
@@ -21,6 +23,10 @@ Die Inventur liest die gespeicherten Projektionen und weist Fehler getrennt aus.
   fälschlich fortgeschrittenen Cursor. Beide Regressionen sind grün. Tests prüfen
   auch den Abgleich außerhalb des Acht-Slice-Fensters, die Quarantäne, die
   gezielte Wiederholung und die Wiederaufnahme unter derselben Backfill-ID.
+  Wächst der Rückstand während des Nachlaufs über das Forward-Fenster hinaus,
+  verlängert der Collector das Catch-up-Ziel. Der Regressionstest prüft die
+  chronologische Verarbeitung bei wandernder Spitze und den Journaleintrag
+  für einen dauerhaft fehlenden Slice.
 - Drei echte Prozessabbrüche nach Parquet, nach Journal-Commit und nach einem
   Store-Effekt vor Bestätigung wurden mit echtem Redis und kontrollierten
   Store-Adaptern wieder aufgenommen. Der separate Test mit echtem Neo4j und
@@ -43,7 +49,10 @@ Die Inventur liest die gespeicherten Projektionen und weist Fehler getrennt aus.
   dauerte 0,43 s allein und 0,68 s mit gleichzeitigem Replay. Der TEI-Median
   lag bei 18,1 ms allein und 26,4 ms unter Replay. Die älteste Vormerkung war
   zum Replay-Start 11 ms alt. Der Batch wurde vollständig abgearbeitet.
-  Die Werte beschreiben das Testfenster. Historische Produktionslast und das
+  Bei der Wiederholung als Repo-Test bestätigten die Writer alle 16
+  Projektionen in 4,45 s. Neo4j und Qdrant enthielten jeweils die erwarteten
+  2.200 Dokumente aus Warm-up, Messläufen und Replay. Die Werte beschreiben
+  synthetische Last im Testfenster. Historische Produktionslast und das
   konkrete Zeitfenster bleiben Gegenstand der Betriebsfreigabe.
 
 ## Feed-Scheduler
@@ -70,25 +79,30 @@ partielle und durch Frist abgebrochene Ergebnisse. Für die folgende Reihe
 lief Qwen3.5-9B AWQ in einem eigenen Testcontainer auf der RTX 5090.
 Modellkennung und JSON-Schema wurden am Endpunkt geprüft. Der Vergleich nutzte
 dieselben eingefrorenen Antworten, dieselbe fachliche Uhr und dieselbe
-Modellkonfiguration. Pro Fall und Stand liegen fünf warme Messungen vor.
-Die geprüften Antwortstatus, Quellen und Beleg-IDs stimmen überein.
+Modellkonfiguration. Der aktuelle Fall hatte einen eingefrorenen Pegelstand
+aus einem Satz. Korpus, Notebooks und Graph waren leer. Die geprüften
+Antwortstatus, Quellen und Beleg-IDs stimmen für die folgenden Messungen überein.
 
 | Fall | Basis Median und Spannweite | Kandidat Median und Spannweite |
 |---|---:|---:|
 | Aktuell | 4,675 s · 4,605–5,083 s | 4,675 s · 4,634–4,706 s |
 | Historisch | 6,011 s · 5,983–6,050 s | 6,038 s · 5,968–6,110 s |
 
-Der Aufwärmversuch vor der Reihe enthält einen 40-s-Timeout. Dieser Verlauf
-steht separat in `latency-baseline.json` und `model-server.log`. Die Reihe
-qualifiziert die Messbarkeit und den Ergebnisvertrag für den isolierten
-lokalen Pfad. Die früheren 82-s-Läufe verwendeten andere Eingaben und
-Modellpfade. Ein belastbares Beschleunigungsziel bleibt offen.
+Die Tabelle verwendet je fünf warme Läufe aus der wiederholten Basisreihe
+und aus dem Kandidaten. Die erste Basisreihe enthielt beim aktuellen Fall
+einen HTTP-502 nach 40,0 s und einen warmen Lauf mit 32,9 s. Sie ist vollständig in
+`latency-baseline.json` dokumentiert. Für die Tabelle wurde die zweite
+Basisreihe verwendet. In diesem isolierten Vergleich zeigen die warmen Messungen einen
+ähnlichen Median mit und ohne zusätzliche Phasenmessung. Für die früheren
+82-s-Läufe und das Beschleunigungsziel fehlt eine vergleichbare Messreihe.
 
-Ein getrennter Echtquellenlauf führte einen öffentlich abgerufenen USGS-
-Originaldatensatz als Eingabebeleg über `/query`. Der Lauf dauerte 7,61 s
-und meldete `partial` mit einem verwendeten Beleg. Angaben stehen in
-`latency-live-source.json`. Dieser Lauf verwendete den HTTP-Datensatz direkt
-als Quelle. [USGS Water Data APIs](https://api.waterdata.usgs.gov/)
+Der separate Lauf über `/query` verwendete einen direkt eingespeisten
+USGS-Abflusswert aus einem öffentlichen Originaldatensatz. Er dauerte
+7,61 s und meldete `partial` mit einem verwendeten Beleg. Tavily war
+deaktiviert. Der ReAct-Agent lief als Modellaufruf ohne Tools, und die
+Korpus-, Notebook- und Graphpfade waren durch leere Adapter ersetzt.
+Der in Paket 3b geforderte Lauf über die echten Quellenpfade steht aus.
+Die Messdaten stehen in `latency-live-source.json`.
 
 ## Viewer und Chronik
 
@@ -97,18 +111,24 @@ als Quelle. [USGS Water Data APIs](https://api.waterdata.usgs.gov/)
   Browserlauf im React-Entwicklungsbuild prüfte StrictMode, erneute Nutzung
   mit `none`, FLIR, Shader-Stages, Listener und Render-Loops. Der vorhandene
   WebGL-Recovery-Test bestand auch mit dem gebauten Release im Software-Renderer.
+  Der CI-Job für den gebauten Frontend-Stand führt ihn mit
+  `playwright.recovery.config.ts` aus.
 - Die Chronik-Matrix prüfte beide HTTP-Endpunkte gegen dieselben Ereignisse
   in acht Fällen, darunter Antimeridian, exakte und partielle Abdeckung,
   veraltete und abgelehnte Revisionen sowie der Fehler der exakten Abfrage.
-  Die Matrix war grün. Eine Zusammenführung der Abfragelogik geht in den Backlog.
+  Die Matrix war grün und belegt den gemeinsamen HTTP-Vertrag. Die Bbox- und
+  Antimeridian-Treffer stammen aus einem Python-Testadapter. Die
+  Antimeridian-Auswertung im Neo4j-Cypher braucht eine eigene Datenbankprüfung.
 
 ## Teststand und Betrieb
 
-Im integrierten Code liefen Ingestion mit 1.870 Tests, Backend mit 1.230,
-Intelligence mit 999 und Frontend mit 969 Tests. Backend-Ruff und `mypy` sowie Frontend-Lint und beide
-TypeScript-Prüfungen waren grün. Die Docker-Konfiguration beider Ingestion-
-Profile wurde gerendert. Die separaten Runtime-Prüfungen verwenden eigene
-Redis-, Neo4j-, Qdrant- und Modellcontainer sowie Testdaten unter `/data`.
+Nach den Review-Fixes bestanden Ingestion mit 1.871 Tests, Backend mit
+1.230, Intelligence mit 999 und Frontend mit 969 Tests. Die reguläre
+Ingestion-Suite wählte 24 Live-Tests ab. Das vollständige CI-Ruff-Kommando
+einschließlich Testcode, Backend-`mypy`, Frontend-Lint, Browser-TypeScript
+und Frontend-Build waren grün. Die acht separat aufrufbaren GDELT-Live-Tests
+bestanden mit eigenen Store-Containern. Die Lastprobe lief gegen einen eigens
+gestarteten TEI-1.9.3-Endpunkt mit Qwen3-Embedding-0.6B.
 
 Der Branch ist für eine Code-Review vorbereitet. Produktiver Rollout,
 historisches Replay im produktiven Bestand und ein Spark-Modellwechsel haben

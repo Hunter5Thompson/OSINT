@@ -29,8 +29,11 @@ der Zuordnung übernehmen. Die Store-Schreibpfade verwenden deterministische IDs
    Zeitraum mit `journal reconcile-job JOB_ID --from START --to ENDE`
    abgeglichen werden. Die neue Zuordnung verwendet dieselbe Job-ID.
 4. `odin-ingest-gdelt forward` führt chronologische Nachlauf-Batches aus. Der
-   erste Lauf pinnt die publizierte Spitze. `status` zeigt `catchup` bis zur
-   bestätigten Obergrenze und danach `ready`. `doctor` prüft das Journalformat
+   erste Lauf pinnt die publizierte Spitze. Sobald der Cursor das Ziel erreicht,
+   wird die Obergrenze verlängert, falls seitdem mehr Slices hinzugekommen sind
+   als in das reguläre Forward-Fenster passen. `status` zeigt `catchup` bis
+   zur bestätigten Obergrenze mit ausreichend kleinem Restabstand und danach
+   `ready`. `doctor` prüft das Journalformat
    und die erreichbaren Abhängigkeiten. Cursor, Pending-Queues und Job-IDs mit
    der Sicherung vergleichen, bevor der Regelbetrieb freigegeben wird.
 
@@ -78,3 +81,49 @@ gehören jeweils zur konkreten Betriebsfreigabe.
   schützen Slice-Details. Das Journal behält die archivierte Identität und das
   Ergebnis. Vor größeren Batchfenstern Speicher, AOF-Rewrite und Plattenreserve
   unter der geplanten Last messen.
+
+## Abnahmen ausführen
+
+Die GDELT-Live-Tests laufen mit vom Test gestarteten Docker-Containern für
+Redis, Neo4j und Qdrant. Die Container verwenden dynamische Loopback-Ports
+und werden nach den Tests mit ihren Testvolumes entfernt. Die Dateien
+entstehen im temporären pytest-Verzeichnis. Aus `services/data-ingestion`
+ausführen.
+
+```bash
+uv sync --locked --all-extras
+uv run --locked pytest -q -m live \
+  integration_tests/test_gdelt_journal_live.py \
+  integration_tests/test_gdelt_wiring_live.py
+```
+
+Die Tests prüfen Redis-Schreibablehnung und Wiederaufnahme, AOF über einen
+Redis-Prozessabbruch, idempotenten Snapshot-Restore, drei SIGKILL-Grenzen,
+Speicherbedarf und AOF-Rewrite sowie den Scheduler-Collector und sechs
+CLI-Aufrufe mit getrenntem Cache und Journal. Der SIGKILL-Test verwendet für
+den bestätigungslosen Store-Effekt einen synchronisierten Dateischreibvorgang.
+Die Verdrahtungsprüfung verwendet eine lokale HTTP-Fixture für GDELT und
+die TEI-Gesundheitsabfrage.
+
+Für die Replay-Lastprobe `ODIN_TEST_TEI_URL` auf einen laufenden TEI-Endpunkt
+mit 1.024 Embedding-Dimensionen setzen. Der Test veröffentlicht synthetisches
+Parquet und schreibt über die regulären Writer in das eigene Neo4j und Qdrant.
+Zeitwerte sind Messdaten. Der Test prüft die vollständige Verarbeitung von
+acht Replay-Slices parallel zu Forward sowie die Anzahl der Dokumente in
+beiden Stores.
+
+```bash
+ODIN_TEST_TEI_URL=http://127.0.0.1:8001 uv run --locked pytest -q -m live \
+  integration_tests/test_gdelt_replay_live.py \
+  -o junit_family=xunit1 --junitxml=/data/gdelt-replay-results.xml
+```
+
+Den Release-Browsertest aus `services/frontend` ausführen. Die Konfiguration
+startet die Vorschau des gebauten Frontends mit Chromium und SwiftShader.
+
+```bash
+npm ci
+npx playwright install chromium
+VITE_SPATIAL_SCOPE_ENABLED=true ODIN_BUILD_REVISION="$(git rev-parse HEAD)" npm run build
+npm run test:browser -- --config playwright.recovery.config.ts
+```

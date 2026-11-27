@@ -6,7 +6,6 @@ import pytest
 
 from app.models.spatial import CatalogProblemCode, SpatialCatalogProblem
 from app.routers import timeline
-from tests.unit.test_timeline_router import _catalog_filter, _exact_activation, client, spatial_loader
 
 REVISION = "spatial-v1-0123456789ab"
 WINDOW = {"t_start": "2026-05-01T00:00:00Z", "t_end": "2026-05-02T00:00:00Z"}
@@ -59,7 +58,8 @@ def samples(events):
     ],
 )
 def test_event_window_and_histogram_share_spatial_contract(
-    client, spatial_loader, monkeypatch, scenario, status, mode, count, exclusions,
+    client, spatial_loader, catalog_filter, exact_activation, monkeypatch,
+    scenario, status, mode, count, exclusions,
 ):
     params = dict(WINDOW)
     scoped = scenario not in {"global", "bbox", "antimeridian"}
@@ -80,7 +80,7 @@ def test_event_window_and_histogram_share_spatial_contract(
                 message="Requested revision is unavailable",
                 recoverable=True,
             )
-        return _catalog_filter()
+        return catalog_filter()
 
     monkeypatch.setattr(timeline, "resolve_catalog_filter", resolve)
     overrides = {}
@@ -90,7 +90,7 @@ def test_event_window_and_histogram_share_spatial_contract(
         overrides["coverage_complete"] = False
     monkeypatch.setattr(timeline.settings, "chronik_exact_max_stale_revision_ratio", 0.01)
     monkeypatch.setattr(timeline.settings, "chronik_exact_spatial_activations", [
-        _exact_activation(**overrides),
+        exact_activation(**overrides),
     ])
 
     async def read_approximate(query, parameters):
@@ -142,4 +142,6 @@ def test_event_window_and_histogram_share_spatial_contract(
     assert application["mode"] == mode
     assert application["catalog_revision"] == (REVISION if scoped else None)
     assert application["completeness"] == ("complete" if mode == "global" else "partial")
-    assert (application["excluded_conflict_count"], application["excluded_stale_revision_count"]) == exclusions
+    assert (
+        application["excluded_conflict_count"], application["excluded_stale_revision_count"],
+    ) == exclusions
