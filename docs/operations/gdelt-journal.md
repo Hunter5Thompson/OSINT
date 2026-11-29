@@ -30,10 +30,19 @@ der Zuordnung übernehmen. Die Store-Schreibpfade verwenden deterministische IDs
    abgeglichen werden. Die neue Zuordnung verwendet dieselbe Job-ID.
 4. `odin-ingest-gdelt forward` führt chronologische Nachlauf-Batches aus. Der
    erste Lauf pinnt die publizierte Spitze. Sobald der Cursor das Ziel erreicht,
-   wird die Obergrenze verlängert, falls seitdem mehr Slices hinzugekommen sind
-   als in das reguläre Forward-Fenster passen. `status` zeigt `catchup` bis
-   zur bestätigten Obergrenze mit ausreichend kleinem Restabstand und danach
-   `ready`. `doctor` prüft das Journalformat
+   wird die Obergrenze verlängert, solange der Restabstand zur publizierten
+   Spitze mehr als die Hälfte des regulären Forward-Fensters beträgt (Standard:
+   mehr als 4 von 8 Slices). Die freie Hälfte fängt einen verspäteten Tick ab:
+   Der Job läuft alle 900 s mit einer Instanz und 1800 s Lauf-Timeout, bis zum
+   nächsten Start laufen also höchstens vier Slices auf. `status` zeigt
+   `catchup` bis zur bestätigten Obergrenze mit ausreichend kleinem Restabstand
+   und danach `ready`. Ausgelassene Slices stehen mit Grund im Hash
+   `gdelt:journal:skipped` des Journal-Redis: `upstream_404` (Datei nie
+   publiziert, im Nachlauf) oder `forward_window` (im Regelbetrieb vom
+   Acht-Slice-Deckel abgeschnitten, etwa nach einem längeren Ausfall; mit
+   `odin-ingest-gdelt backfill --from … --to …` nachholen). Kein Kommando wertet
+   den Hash bisher aus, er muss direkt im Journal-Redis geprüft werden.
+   `doctor` prüft das Journalformat
    und die erreichbaren Abhängigkeiten. Cursor, Pending-Queues und Job-IDs mit
    der Sicherung vergleichen, bevor der Regelbetrieb freigegeben wird.
 

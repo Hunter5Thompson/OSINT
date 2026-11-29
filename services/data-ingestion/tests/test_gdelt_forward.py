@@ -395,6 +395,28 @@ async def test_forward_catchup_is_bounded_to_recent_window(tmp_path, monkeypatch
 
 
 @pytest.mark.asyncio
+async def test_forward_window_records_every_discarded_slice(tmp_path, monkeypatch):
+    """Slices the regular window drops are journaled with a reason, not only logged."""
+    from gdelt_raw.config import get_settings
+
+    monkeypatch.setenv("GDELT_FORWARD_MAX_CATCHUP_SLICES", "4")
+    get_settings.cache_clear()
+    try:
+        state, calls = await _forward_with(
+            monkeypatch, tmp_path, last_done="20260926100000", latest="20260926114500")
+    finally:
+        get_settings.cache_clear()
+
+    assert [c[0] for c in calls] == [
+        "20260926110000", "20260926111500", "20260926113000", "20260926114500"]
+    # hget, not hgetall: fakeredis 2.36 + redis-py 8 skips decoding for hgetall.
+    dropped = ["20260926101500", "20260926103000", "20260926104500"]
+    assert [await state.r.hget("gdelt:journal:skipped", sid) for sid in dropped] == [
+        "forward_window"] * 3
+    assert await state.r.hlen("gdelt:journal:skipped") == 3
+
+
+@pytest.mark.asyncio
 async def test_forward_first_run_processes_only_announced_slice(tmp_path, monkeypatch):
     _, calls = await _forward_with(
         monkeypatch, tmp_path, last_done=None, latest="20260926114500")

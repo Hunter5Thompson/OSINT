@@ -23,10 +23,16 @@ Die Inventur liest die gespeicherten Projektionen und weist Fehler getrennt aus.
   fälschlich fortgeschrittenen Cursor. Beide Regressionen sind grün. Tests prüfen
   auch den Abgleich außerhalb des Acht-Slice-Fensters, die Quarantäne, die
   gezielte Wiederholung und die Wiederaufnahme unter derselben Backfill-ID.
-  Wächst der Rückstand während des Nachlaufs über das Forward-Fenster hinaus,
-  verlängert der Collector das Catch-up-Ziel. Der Regressionstest prüft die
+  Wächst der Rückstand während des Nachlaufs, verlängert der Collector das
+  Catch-up-Ziel und übergibt erst an den Regelbetrieb, wenn höchstens die
+  Hälfte des Forward-Fensters belegt ist. Der Regressionstest prüft die
   chronologische Verarbeitung bei wandernder Spitze und den Journaleintrag
-  für einen dauerhaft fehlenden Slice.
+  für einen dauerhaft fehlenden Slice. Eine Simulation über Rückstände von 16
+  bis 200 Slices mit einem bis vier neuen Slices pro Tick (bis zur Grenze des
+  1800-s-Job-Timeouts) verlangt, dass jeder Slice der Umstellungslücke
+  verarbeitet wird und der Nachlauf endet. Mutationen der Übergabeschwelle
+  (≤ 8, < 8, ≤ 2) fallen darin rot. Im Regelbetrieb vom Acht-Slice-Deckel
+  abgeschnittene Slices stehen mit Grund `forward_window` im Journal.
 - Drei echte Prozessabbrüche nach Parquet, nach Journal-Commit und nach einem
   Store-Effekt vor Bestätigung wurden mit echtem Redis und kontrollierten
   Store-Adaptern wieder aufgenommen. Der separate Test mit echtem Neo4j und
@@ -122,7 +128,7 @@ Die Messdaten stehen in `latency-live-source.json`.
 
 ## Teststand und Betrieb
 
-Nach den Review-Fixes bestanden Ingestion mit 1.871 Tests, Backend mit
+Nach den Review-Fixes bestanden Ingestion mit 1.924 Tests, Backend mit
 1.230, Intelligence mit 999 und Frontend mit 969 Tests. Die reguläre
 Ingestion-Suite wählte 24 Live-Tests ab. Das vollständige CI-Ruff-Kommando
 einschließlich Testcode, Backend-`mypy`, Frontend-Lint, Browser-TypeScript

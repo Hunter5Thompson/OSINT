@@ -105,6 +105,66 @@ async def test_catchup_keeps_newly_published_slices_when_upstream_advances(tmp_p
     assert await journal.journal_phase() == "ready"
 
 
+async def _simulate_cutover(tmp_path, monkeypatch, *, gap, slices_per_tick, ticks=80):
+    """Drive run_forward while GDELT publishes ``slices_per_tick`` new slices per tick.
+
+    Returns the cutover-window slices that were never processed and the
+    number of skipped-slice journal entries.
+    """
+    journal = state()
+    await bootstrap_journal(journal, INITIAL)
+    fmt, step = "%Y%m%d%H%M%S", timedelta(minutes=15)
+    initial = datetime.strptime(INITIAL, fmt)
+    head = {"dt": initial + gap * step}
+
+    async def fetch():
+        return _entries_from_base(head["dt"].strftime(fmt))
+
+    processed = set()
+
+    async def process(entries, **kwargs):
+        processed.add(entries[0].slice_id)
+        await journal.advance_last_slice("parquet", entries[0].slice_id)
+
+    monkeypatch.setattr("gdelt_raw.run.fetch_lastupdate", fetch)
+    monkeypatch.setattr("gdelt_raw.run.replay_pending", AsyncMock())
+    monkeypatch.setattr("gdelt_raw.run.run_forward_slice", process)
+    for _ in range(ticks):
+        await run_forward(journal, None, None, tmp_path)
+        head["dt"] += slices_per_tick * step
+    last_seen = head["dt"] - slices_per_tick * step
+    expected = []
+    cur = initial + step
+    while cur <= last_seen:
+        expected.append(cur.strftime(fmt))
+        cur += step
+    assert await journal.journal_phase() == "ready"
+    missing = [sid for sid in expected if sid not in processed]
+    return missing, await journal.r.hlen("gdelt:journal:skipped")
+
+
+@pytest.mark.parametrize("gap", [16, 40, 56, 64, 65, 68, 72, 73, 100, 200])
+async def test_cutover_never_drops_a_slice_at_one_new_slice_per_tick(tmp_path, monkeypatch, gap):
+    missing, skipped = await _simulate_cutover(
+        tmp_path, monkeypatch, gap=gap, slices_per_tick=1)
+    assert missing == []
+    assert skipped == 0
+
+
+@pytest.mark.parametrize("slices_per_tick", [2, 3, 4])
+@pytest.mark.parametrize("gap", [16, 40, 56, 64, 65, 66, 67, 68, 69, 70, 71, 72, 100, 200])
+async def test_cutover_survives_late_ticks_up_to_the_job_timeout(
+    tmp_path, monkeypatch, gap, slices_per_tick,
+):
+    """The forward job runs every 900 s with max_instances=1 and a 1800 s run
+    timeout, so a slow tick lets up to four slices pile up before the next one.
+    Catch-up must still finish and hand over without losing a cutover slice."""
+    missing, skipped = await _simulate_cutover(
+        tmp_path, monkeypatch, gap=gap, slices_per_tick=slices_per_tick)
+    assert missing == []
+    assert skipped == 0
+
+
 async def test_interrupted_legacy_import_keeps_identity_and_can_be_retried(tmp_path, monkeypatch):
     original, target = state(), state()
     await original.set_last_slice("parquet", INITIAL)

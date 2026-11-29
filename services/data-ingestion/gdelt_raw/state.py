@@ -20,6 +20,7 @@ Projection = Literal["neo4j", "qdrant"]
 STREAMS = ("events", "mentions", "gkg")
 PROJECTIONS = ("neo4j", "qdrant")
 JOURNAL_META = "gdelt:journal:metadata"
+JOURNAL_SKIPPED = "gdelt:journal:skipped"
 JOURNAL_VERSION = "1"
 
 

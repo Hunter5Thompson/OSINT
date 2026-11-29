@@ -27,7 +27,7 @@ from gdelt_raw.downloader import (
 from gdelt_raw.filter import FilterResult, apply_filters
 from gdelt_raw.parser import parse_events, parse_gkg, parse_mentions
 from gdelt_raw.recovery import apply_projection, replay_pending
-from gdelt_raw.state import JOURNAL_META, STREAMS, GDELTState
+from gdelt_raw.state import JOURNAL_META, JOURNAL_SKIPPED, STREAMS, GDELTState
 from gdelt_raw.writers.parquet_writer import (
     confirm_published_slice,
     write_stream_parquet,
@@ -246,7 +246,9 @@ async def _forward_tick(
         start = datetime.strptime(last_done, fmt) + timedelta(minutes=15)
         todo = islice(enumerate_slices_for_range(start, datetime.strptime(target, fmt)), limit)
     else:
-        todo = _forward_slice_ids(last_done, latest_slice, limit)
+        todo, dropped = _forward_slice_ids(last_done, latest_slice, limit)
+        if dropped:
+            await state.r.hset(JOURNAL_SKIPPED, mapping=dict.fromkeys(dropped, "forward_window"))
     # lastupdate.txt announces a slice minutes before its files exist, so walk
     # oldest -> newest and stop at the first unpublished one without advancing
     # state; the next tick resumes there. A slice still missing well behind the
@@ -269,7 +271,7 @@ async def _forward_tick(
                         log.warning("gdelt_slice_missing_skipped", slice=sid,
                                     url=str(exc.request.url), latest=latest_slice)
                         if phase == "catchup":
-                            await state.r.hset("gdelt:journal:skipped", sid, "upstream_404")
+                            await state.r.hset(JOURNAL_SKIPPED, sid, "upstream_404")
                             await state.advance_last_slice("parquet", sid)
                         continue
                     log.warning(
@@ -284,8 +286,9 @@ async def _forward_tick(
         cursor = await state.get_last_slice("parquet")
         if cursor < target:
             return
-        if _slices_between(cursor, latest_slice) > limit:
-            # The regular forward window would discard the oldest part of this gap.
+        if _slices_between(cursor, latest_slice) > limit // 2:
+            # Hand over only with half the regular window free: a tick that fires
+            # late must still fit the window, or its oldest cutover slices drop.
             await state.r.hset(JOURNAL_META, "catchup_target", latest_slice)
             return
         await state.r.hset(JOURNAL_META, "phase", "ready")
@@ -308,18 +311,23 @@ def _entries_from_base(slice_id: str) -> list[LastUpdateEntry]:
     ]
 
 
-def _forward_slice_ids(last_done: str | None, latest: str, max_slices: int) -> list[str]:
-    """Slices after ``last_done`` up to ``latest``, capped to the newest ``max_slices``."""
+def _forward_slice_ids(
+    last_done: str | None, latest: str, max_slices: int,
+) -> tuple[list[str], list[str]]:
+    """Slices after ``last_done`` up to ``latest``, capped to the newest ``max_slices``.
+
+    Returns ``(todo, dropped)``; ``dropped`` are the older slices the cap discards.
+    """
     if last_done is None:
-        return [latest]
+        return [latest], []
     fmt = "%Y%m%d%H%M%S"
     start = datetime.strptime(last_done, fmt) + timedelta(minutes=15)
     ids = list(enumerate_slices_for_range(start, datetime.strptime(latest, fmt)))
     if len(ids) > max_slices:
         log.warning("gdelt_forward_gap_exceeds_catchup", first_missing=ids[0],
                     resume_from=ids[-max_slices], skipped=len(ids) - max_slices)
-        ids = ids[-max_slices:]
-    return ids
+        return ids[-max_slices:], ids[:-max_slices]
+    return ids, []
 
 
 # ---------------------------------------------------------------------------
