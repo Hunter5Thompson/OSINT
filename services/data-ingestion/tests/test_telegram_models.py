@@ -47,6 +47,38 @@ class TestChannelConfig:
             )
 
 
+class TestChannelMediaPolicy:
+    def _channel(self, media):
+        return ChannelConfig(
+            handle="DeepStateEN",
+            name="DeepState Map (EN)",
+            category="conflict_ukraine",
+            source_bias="pro_ukrainian",
+            language="en",
+            priority="high",
+            media=media,
+        )
+
+    def test_photo_mode_downloads_photos_only(self):
+        ch = self._channel("photo")
+        assert ch.downloads_photos is True
+        assert ch.downloads_all_media is False
+
+    def test_true_downloads_all_media(self):
+        ch = self._channel(True)
+        assert ch.downloads_photos is True
+        assert ch.downloads_all_media is True
+
+    def test_false_downloads_nothing(self):
+        ch = self._channel(False)
+        assert ch.downloads_photos is False
+        assert ch.downloads_all_media is False
+
+    def test_unknown_media_mode_rejected(self):
+        with pytest.raises(ValueError):
+            self._channel("video")
+
+
 class TestChannelsFile:
     def test_load_channels_list(self):
         data = {
@@ -160,6 +192,16 @@ class TestChannelYAML:
         handles = [ch.handle for ch in cf.channels]
         assert "OSINTdefender" in handles
         assert "rybar" in handles
+
+    def test_operator_media_policy(self):
+        """2026-11-29 operator decision: only situation maps are wanted from
+        DeepStateEN (photos, no video); rybar media is off, its text stays."""
+        yaml_path = Path(__file__).parent.parent / "feeds" / "telegram_channels.yaml"
+        with open(yaml_path) as f:
+            raw = yaml.safe_load(f)
+        by_handle = {ch.handle: ch for ch in ChannelsFile(**raw).channels}
+        assert by_handle["DeepStateEN"].media == "photo"
+        assert by_handle["rybar"].media is False
 
     def test_all_channels_have_required_fields(self):
         yaml_path = Path(__file__).parent.parent / "feeds" / "telegram_channels.yaml"

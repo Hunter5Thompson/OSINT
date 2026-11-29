@@ -415,17 +415,17 @@ class TelegramCollector:
         # Media download
         media_paths: list[str] = []
         media_types: list[str] = []
-        if channel.media and msg.photo:
+        if channel.downloads_photos and msg.photo:
             path = await self._download_media(channel.handle, msg)
             if path:
                 media_paths.append(path)
                 media_types.append("photo")
-        elif channel.media and msg.video:
+        elif channel.downloads_all_media and msg.video:
             path = await self._download_media(channel.handle, msg)
             if path:
                 media_paths.append(path)
                 media_types.append("video")
-        elif channel.media and msg.document:
+        elif channel.downloads_all_media and msg.document:
             path = await self._download_media(channel.handle, msg)
             if path:
                 media_paths.append(path)
@@ -506,14 +506,14 @@ class TelegramCollector:
         # Download all media from album
         media_paths: list[str] = []
         media_types: list[str] = []
-        if channel.media:
+        if channel.downloads_photos:
             for m in msgs:
                 if m.photo:
                     path = await self._download_media(channel.handle, m)
                     if path:
                         media_paths.append(path)
                         media_types.append("photo")
-                elif m.video:
+                elif m.video and channel.downloads_all_media:
                     path = await self._download_media(channel.handle, m)
                     if path:
                         media_paths.append(path)
