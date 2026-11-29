@@ -760,6 +760,75 @@ class TestAlbumVisionSingleEnqueue:
         assert enqueued_data["media_path"] == "/data/photo0.jpg"
 
 
+class TestPhotoOnlyMediaMode:
+    """media: photo downloads photos but never videos or documents."""
+
+    def _channel(self, media="photo"):
+        from feeds.telegram_models import ChannelConfig
+
+        return ChannelConfig(
+            handle="DeepStateEN", name="DeepState", category="conflict_ukraine",
+            source_bias="pro_ukrainian", language="en", priority="high", media=media,
+        )
+
+    def _collector(self):
+        with patch("feeds.telegram_collector._load_channels", return_value=[]):
+            collector = TelegramCollector(redis_client=None)
+        collector._settings = _make_settings(telegram_media_path="/tmp/test_media")
+        collector._download_media = AsyncMock(return_value="/data/x/file")
+        collector._embed_and_upsert = AsyncMock(return_value=True)
+        collector._mark_seen = AsyncMock()
+        return collector
+
+    def _msg(self, msg_id=1, *, photo=False, video=False, document=False, grouped_id=None):
+        m = _make_mock_message(msg_id=msg_id, grouped_id=grouped_id, has_photo=photo)
+        m.video = MagicMock() if video else None
+        m.document = MagicMock() if document else None
+        return m
+
+    async def _single(self, collector, ch, msg):
+        with patch("pipeline.process_item", new_callable=AsyncMock, return_value=None):
+            await collector._process_single(ch, msg, "chash")
+        return collector._embed_and_upsert.call_args.kwargs
+
+    async def test_single_photo_downloaded(self):
+        collector = self._collector()
+        kwargs = await self._single(collector, self._channel(), self._msg(photo=True))
+        collector._download_media.assert_awaited_once()
+        assert kwargs["media_types"] == ["photo"]
+
+    async def test_single_video_not_downloaded(self):
+        collector = self._collector()
+        kwargs = await self._single(collector, self._channel(), self._msg(video=True))
+        collector._download_media.assert_not_awaited()
+        assert kwargs["media_types"] == []
+        assert kwargs["has_media"] is False
+
+    async def test_single_document_not_downloaded(self):
+        collector = self._collector()
+        kwargs = await self._single(collector, self._channel(), self._msg(document=True))
+        collector._download_media.assert_not_awaited()
+        assert kwargs["media_types"] == []
+
+    async def test_single_video_still_downloaded_when_media_true(self):
+        collector = self._collector()
+        kwargs = await self._single(collector, self._channel(media=True), self._msg(video=True))
+        collector._download_media.assert_awaited_once()
+        assert kwargs["media_types"] == ["video"]
+
+    async def test_album_skips_videos(self):
+        collector = self._collector()
+        msgs = [
+            self._msg(101, photo=True, grouped_id=7),
+            self._msg(102, video=True, grouped_id=7),
+        ]
+        with patch("pipeline.process_item", new_callable=AsyncMock, return_value=None):
+            await collector._process_album(self._channel(), msgs, "chash")
+        assert collector._download_media.await_count == 1
+        assert collector._download_media.await_args.args[1].id == 101
+        assert collector._embed_and_upsert.call_args.kwargs["media_types"] == ["photo"]
+
+
 # ── Scheduler integration tests ──────────────────────────────────────
 
 

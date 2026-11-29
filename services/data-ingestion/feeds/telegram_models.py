@@ -18,7 +18,17 @@ class ChannelConfig(BaseModel):
     ]
     language: str
     priority: Literal["high", "medium", "low"]
-    media: bool
+    # true = photos, videos and documents; "photo" = photos only; false = no media.
+    media: bool | Literal["photo"]
+
+    @property
+    def downloads_photos(self) -> bool:
+        return self.media is True or self.media == "photo"
+
+    @property
+    def downloads_all_media(self) -> bool:
+        """Videos and documents are fetched only for ``media: true``."""
+        return self.media is True
 
 
 class ChannelsFile(BaseModel):

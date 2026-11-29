@@ -21,7 +21,7 @@ channels:
     source_bias: pro_ukrainian
     language: en
     priority: high
-    media: true
+    media: photo  # situation maps only, no video
 
   - handle: wartranslated
     name: "War Translated"
@@ -45,4 +45,4 @@ channels:
     source_bias: pro_russian
     language: en
     priority: medium
-    media: true
+    media: false  # text only (operator decision 2026-11-29)
