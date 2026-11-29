@@ -5,11 +5,13 @@ Neo4j and Qdrant replay independently — Qdrant never blocks on Neo4j.
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 
 import structlog
 
-from gdelt_raw.state import GDELTState
+from gdelt_raw.config import get_settings
+from gdelt_raw.state import GDELTState, Projection
 
 log = structlog.get_logger(__name__)
 
@@ -24,44 +26,57 @@ def _parquet_exists(parquet_base: Path, stream: str, slice_id: str) -> bool:
     return p.exists()
 
 
-async def replay_pending(
-    state: GDELTState,
-    *,
-    parquet_base: Path,
-    neo4j_writer,
-    qdrant_writer,
-    limit: int = 10,
+async def apply_projection(
+    state: GDELTState, store: Projection, slice_id: str, *, parquet_base: Path,
+    write, verify_files: bool = True,
 ) -> None:
-    # Neo4j recovery — needs all three parquet streams
-    for slice_id in await state.list_pending("neo4j", limit=limit):
-        if not all(_parquet_exists(parquet_base, s, slice_id)
-                   for s in ("events", "gkg", "mentions")):
-            log.info("neo4j_recovery_skipped_parquet_missing", slice=slice_id)
-            continue
-        try:
-            await neo4j_writer.write_from_parquet(
-                parquet_base, slice_id, _slice_date(slice_id))
-            await state.set_store_state(slice_id, "neo4j", "done")
-            await state.remove_pending("neo4j", slice_id)
-            await state.advance_last_slice("neo4j", slice_id)
-            log.info("neo4j_recovery_done", slice=slice_id)
-        except Exception as e:
-            log.error("neo4j_recovery_retry_failed", slice=slice_id, error=str(e))
+    settings = get_settings()
+    timeout = settings.projection_timeout_seconds
+    lease = await state.claim_projection(store, slice_id, timeout + 60)
+    if lease is None:
+        return
+    try:
+        streams = ("events", "gkg", "mentions") if store == "neo4j" else ("gkg",)
+        if verify_files and not all(_parquet_exists(parquet_base, s, slice_id) for s in streams):
+            raise FileNotFoundError(f"missing Parquet for {store}/{slice_id}")
+        async with asyncio.timeout(timeout):
+            await write(parquet_base, slice_id, _slice_date(slice_id))
+    except Exception as exc:
+        reason = str(exc) or type(exc).__name__
+        log.error("gdelt_projection_failed", store=store, slice=slice_id, error=reason)
+        await state.finish_projection(
+            store, slice_id, lease, error=reason,
+            retry=settings.projection_retry_seconds, maximum=settings.projection_max_attempts,
+        )
+    else:
+        if not await state.finish_projection(store, slice_id, lease):
+            log.warning("gdelt_projection_lease_expired", store=store, slice=slice_id)
 
-    # Qdrant recovery — needs only GKG parquet
-    for slice_id in await state.list_pending("qdrant", limit=limit):
-        if not _parquet_exists(parquet_base, "gkg", slice_id):
-            log.info("qdrant_recovery_skipped_parquet_missing", slice=slice_id)
-            continue
-        try:
-            await qdrant_writer.upsert_from_parquet(
-                parquet_base, slice_id, _slice_date(slice_id))
-            await state.set_store_state(slice_id, "qdrant", "done")
-            await state.remove_pending("qdrant", slice_id)
-            await state.advance_last_slice("qdrant", slice_id)
-            log.info("qdrant_recovery_done", slice=slice_id)
-        except Exception as e:
-            log.error("qdrant_recovery_retry_failed", slice=slice_id, error=str(e))
+
+async def replay_pending(
+    state: GDELTState, *, parquet_base: Path, neo4j_writer, qdrant_writer,
+    limit: int = 10, parallel_per_store: int = 1,
+) -> None:
+    # A missing mount must not consume attempts across the entire queue.
+    if not parquet_base.is_dir():
+        raise RuntimeError(f"GDELT Parquet dependency unavailable: {parquet_base}")
+
+    async def replay_store(store: Projection, writer):
+        due = iter(await state.due_projections(store, limit))
+
+        async def worker():
+            for slice_id in due:
+                await apply_projection(
+                    state, store, slice_id, parquet_base=parquet_base, write=writer,
+                )
+
+        async with asyncio.TaskGroup() as workers:
+            for _ in range(parallel_per_store):
+                workers.create_task(worker())
+
+    async with asyncio.TaskGroup() as stores:
+        stores.create_task(replay_store("neo4j", neo4j_writer.write_from_parquet))
+        stores.create_task(replay_store("qdrant", qdrant_writer.upsert_from_parquet))
 
 
 async def reconcile_forward_state(state: GDELTState) -> dict:

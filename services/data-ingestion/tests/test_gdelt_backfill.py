@@ -1,18 +1,14 @@
 """Tests for GDELT backfill flow (resumable, parallel)."""
 
 from datetime import datetime
-from unittest.mock import AsyncMock  # noqa: F401  (kept per plan)
+from unittest.mock import AsyncMock
 
 import fakeredis.aioredis
 import pytest
 
-from gdelt_raw.run import (
-    enumerate_slices_for_range,
-    initialize_backfill,
-    mark_slice_done,
-    mark_slice_failed,
-)
-from gdelt_raw.state import GDELTState
+from gdelt_raw.backfill import BackfillQueue
+from gdelt_raw.run import enumerate_slices_for_range, initialize_backfill
+from gdelt_raw.state import JOURNAL_META, GDELTState
 
 
 def test_enumerate_slices_full_day():
@@ -45,6 +41,8 @@ def test_enumerate_slices_31_days():
 async def test_backfill_initializes_pending_set():
     r = fakeredis.aioredis.FakeRedis(decode_responses=True)
     state = GDELTState(r)
+    state.r.info = AsyncMock(return_value={"used_memory": 0, "maxmemory": 128 * 1024**2})
+    await state.r.hset(JOURNAL_META, mapping={"version": "1", "phase": "ready"})
     job = await initialize_backfill(
         state, job_id="job-a",
         start=datetime(2026, 4, 25, 0, 0),
@@ -60,12 +58,16 @@ async def test_backfill_initializes_pending_set():
 async def test_backfill_marks_slice_done_removes_from_pending():
     r = fakeredis.aioredis.FakeRedis(decode_responses=True)
     state = GDELTState(r)
+    state.r.info = AsyncMock(return_value={"used_memory": 0, "maxmemory": 128 * 1024**2})
+    await state.r.hset(JOURNAL_META, mapping={"version": "1", "phase": "ready"})
     await initialize_backfill(
         state, job_id="job-b",
         start=datetime(2026, 4, 25, 0, 0),
         end=datetime(2026, 4, 25, 0, 0),
     )
-    await mark_slice_done(state, "job-b", "20260425000000")
+    queue = BackfillQueue(state, "job-b")
+    sid, token = await queue.claim(60)
+    assert await queue.finish(sid, token)
     pending = await r.zrange("gdelt:backfill:job-b:pending", 0, -1)
     done = await r.smembers("gdelt:backfill:job-b:done")
     assert pending == []
@@ -76,12 +78,16 @@ async def test_backfill_marks_slice_done_removes_from_pending():
 async def test_backfill_failed_slice_is_retryable():
     r = fakeredis.aioredis.FakeRedis(decode_responses=True)
     state = GDELTState(r)
+    state.r.info = AsyncMock(return_value={"used_memory": 0, "maxmemory": 128 * 1024**2})
+    await state.r.hset(JOURNAL_META, mapping={"version": "1", "phase": "ready"})
     await initialize_backfill(
         state, job_id="job-c",
         start=datetime(2026, 4, 25, 0, 0),
         end=datetime(2026, 4, 25, 0, 0),
     )
-    await mark_slice_failed(state, "job-c", "20260425000000", reason="boom")
+    queue = BackfillQueue(state, "job-c")
+    sid, token = await queue.claim(60)
+    assert await queue.finish(sid, token, error="boom")
     # Failed slices move to :failed AND remain re-enqueueable via resume
     failed = await r.smembers("gdelt:backfill:job-c:failed")
     assert "20260425000000" in failed
@@ -89,19 +95,72 @@ async def test_backfill_failed_slice_is_retryable():
 
 @pytest.mark.asyncio
 async def test_resume_reenqueues_failed_slices():
-    from gdelt_raw.run import resume_backfill_pending
     r = fakeredis.aioredis.FakeRedis(decode_responses=True)
     state = GDELTState(r)
+    state.r.info = AsyncMock(return_value={"used_memory": 0, "maxmemory": 128 * 1024**2})
+    await state.r.hset(JOURNAL_META, mapping={"version": "1", "phase": "ready"})
     await initialize_backfill(
         state, job_id="job-d",
         start=datetime(2026, 4, 25, 0, 0),
         end=datetime(2026, 4, 25, 0, 30),
     )
-    await mark_slice_done(state, "job-d", "20260425000000")
-    await mark_slice_failed(state, "job-d", "20260425001500", reason="net")
+    queue = BackfillQueue(state, "job-d")
+    sid, token = await queue.claim(60)
+    assert await queue.finish(sid, token)
+    sid, token = await queue.claim(60)
+    assert await queue.finish(sid, token, error="net")
     # Pending now contains only 20260425003000
-    await resume_backfill_pending(state, "job-d")
+    await queue.requeue_failed()
     # After resume, failed is empty and pending contains the retry
     pending = await r.zrange("gdelt:backfill:job-d:pending", 0, -1)
     assert "20260425001500" in pending
     assert await r.smembers("gdelt:backfill:job-d:failed") == set()
+
+
+@pytest.mark.asyncio
+async def test_backfill_job_stays_open_until_both_stores_confirm(tmp_path, monkeypatch):
+    from gdelt_raw.run import run_backfill
+
+    state = GDELTState(fakeredis.aioredis.FakeRedis(decode_responses=True))
+    state.r.info = AsyncMock(return_value={"used_memory": 0, "maxmemory": 128 * 1024**2})
+    await state.r.hset(JOURNAL_META, mapping={"version": "1", "phase": "ready"})
+    start = datetime(2026, 4, 25, 12)
+    sid = "20260425120000"
+
+    async def fake_slice(entries, **kwargs):
+        for stream in ("events", "mentions", "gkg"):
+            await state.set_stream_parquet(sid, stream, "done")
+        await state.set_store_state(sid, "neo4j", "done")
+        await state.set_store_state(sid, "qdrant", "failed:unavailable")
+        await state.add_pending("qdrant", sid)
+
+    monkeypatch.setattr("gdelt_raw.run.run_forward_slice", fake_slice)
+    await run_backfill(
+        start, start, state=state, neo4j_writer=None, qdrant_writer=None,
+        parquet_base=tmp_path, job_id="partial", parallel=1,
+    )
+
+    assert await state.r.get("gdelt:backfill:partial:state") != "done"
+    assert await state.r.smembers("gdelt:backfill:partial:done") == set()
+    assert await state.list_pending("qdrant") == [sid]
+
+
+@pytest.mark.asyncio
+async def test_cancelled_backfill_worker_does_not_drop_the_claimed_slice(tmp_path, monkeypatch):
+    import asyncio
+
+    from gdelt_raw.run import run_backfill
+
+    state = GDELTState(fakeredis.aioredis.FakeRedis(decode_responses=True))
+    state.r.info = AsyncMock(return_value={"used_memory": 0, "maxmemory": 128 * 1024**2})
+    await state.r.hset(JOURNAL_META, mapping={"version": "1", "phase": "ready"})
+    start = datetime(2026, 4, 25, 12)
+    monkeypatch.setattr(
+        "gdelt_raw.run.run_forward_slice", AsyncMock(side_effect=asyncio.CancelledError),
+    )
+    with pytest.raises(asyncio.CancelledError):
+        await run_backfill(
+            start, start, state=state, neo4j_writer=None, qdrant_writer=None,
+            parquet_base=tmp_path, job_id="interrupted", parallel=1,
+        )
+    assert await state.r.zrange("gdelt:backfill:interrupted:pending", 0, -1) == ["20260425120000"]

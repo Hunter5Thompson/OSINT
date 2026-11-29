@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import math
 import time
@@ -16,6 +15,7 @@ from qdrant_client import QdrantClient
 from qdrant_client.models import FieldCondition, Filter, MatchText
 
 from config import settings
+from feeds.thread_work import run_blocking
 
 log = structlog.get_logger(__name__)
 
@@ -113,7 +113,7 @@ class HotspotUpdater:
         because we want a count of recently ingested items matching the name.
         """
         query_text = hotspot_name.replace("/", " ").replace("-", " ")
-        results, _ = await asyncio.to_thread(
+        results, _ = await run_blocking(
             self.qdrant.scroll,
             collection_name=settings.qdrant_collection,
             scroll_filter=Filter(
@@ -300,4 +300,4 @@ class HotspotUpdater:
                 await self._redis.close()
                 self._redis = None
         finally:
-            await asyncio.to_thread(self.qdrant.close)
+            await run_blocking(self.qdrant.close)

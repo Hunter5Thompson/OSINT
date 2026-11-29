@@ -30,13 +30,16 @@ async def test_full_forward_tick_against_real_stores(tmp_path):
     import redis.asyncio as aioredis
     from qdrant_client import AsyncQdrantClient
 
+    from gdelt_raw.inventory import inventory_slice
+    from gdelt_raw.journal_admin import bootstrap_journal
     from gdelt_raw.parser import parse_events, parse_gkg, parse_mentions
-    from gdelt_raw.run import ParsedSlice
+    from gdelt_raw.recovery import replay_pending
+    from gdelt_raw.run import ParsedSlice, _entries_from_base, run_forward_slice
     from gdelt_raw.state import GDELTState
     from gdelt_raw.writers.neo4j_writer import Neo4jWriter
     from gdelt_raw.writers.qdrant_writer import QdrantWriter, default_tei_embed
 
-    slice_id = "99999425120000"  # test-sentinel slice_id, safe to clean up
+    slice_id = "99990425120000"  # test-sentinel slice_id, safe to clean up
     date = "9999-04-25"
 
     r = aioredis.from_url(
@@ -126,7 +129,10 @@ async def test_full_forward_tick_against_real_stores(tmp_path):
             + pl.col("doc_id").str.split(":").list.get(-1)
         ).alias("doc_id")
     )
-    mentions_canon = canonicalize_mentions(fr.mentions)
+    mentions_canon = canonicalize_mentions(fr.mentions).with_columns(
+        (pl.lit(sentinel_prefix_ev) + pl.col("event_id").str.split(":").list.get(-1))
+        .alias("event_id"),
+    )
 
     write_stream_parquet(
         ev_canon,
@@ -150,30 +156,36 @@ async def test_full_forward_tick_against_real_stores(tmp_path):
         slice_id=slice_id,
     )
 
-    for st in ("events", "mentions", "gkg"):
-        await state.set_stream_parquet(slice_id, st, "done")
+    await bootstrap_journal(state, "99990425114500")
+    before = await inventory_slice(parquet_base, slice_id, neo4j=neo4j, qdrant=qdrant)
+    assert before["state"] == "missing_projections", before
 
-    # 3. Neo4j write from parquet
+    # Simulate a graph transaction committed before its Redis acknowledgement.
+    await state.commit_slice(slice_id, advance=True, recovered=True)
     await neo4j.write_from_parquet(parquet_base, slice_id, date)
-    await state.set_store_state(slice_id, "neo4j", "done")
+    assert await state.list_pending("neo4j") == [slice_id]
+    assert await state.list_pending("qdrant") == [slice_id]
+    await replay_pending(state, parquet_base=parquet_base, neo4j_writer=neo4j, qdrant_writer=qdrant)
 
-    # Assert at least one sentinel event exists
-    async with neo4j._driver.session() as s:
-        result = await s.run(
-            "MATCH (e:GDELTEvent) WHERE e.event_id STARTS WITH $p RETURN count(e) AS n",
-            {"p": sentinel_prefix_ev},
+    await run_forward_slice(
+        _entries_from_base(slice_id), state=state, parquet_base=parquet_base,
+        neo4j_writer=neo4j, qdrant_writer=qdrant, tmp_dir=tmp_path,
+    )
+    assert await state.get_last_slice("parquet") == slice_id
+    assert await state.is_slice_fully_done(slice_id)
+    assert await state.list_pending("neo4j") == []
+    assert await state.list_pending("qdrant") == []
+    restored = await inventory_slice(parquet_base, slice_id, neo4j=neo4j, qdrant=qdrant)
+    assert restored["state"] == "complete", restored
+    assert ev_canon.height > 0 and gkg_canon.height > 0
+    async with neo4j._driver.session() as session:
+        result = await session.run(
+            "MATCH (e:GDELTEvent) WHERE e.event_id STARTS WITH $p "
+            "RETURN count(e) AS nodes, count(DISTINCT e.event_id) AS ids",
+            p=sentinel_prefix_ev,
         )
-        n = (await result.single())["n"]
-    assert n >= 1, "no sentinel GDELTEvent found in Neo4j"
-
-    # 4. Qdrant write from parquet
-    n_points = await qdrant.upsert_from_parquet(parquet_base, slice_id, date)
-    await state.set_store_state(slice_id, "qdrant", "done")
-    assert n_points >= 1, "no sentinel gkg_doc upserted to Qdrant"
-
-    # 5. State assertions
-    await state.set_last_slice("parquet", slice_id)
-    assert await state.is_slice_fully_done(slice_id) is True
+        verified = await result.single()
+        assert verified["nodes"] == verified["ids"] == ev_canon["event_id"].n_unique()
 
     # 6. Cleanup
     async with neo4j._driver.session() as s:
@@ -199,13 +211,7 @@ async def test_full_forward_tick_against_real_stores(tmp_path):
         ),
     )
 
-    # Redis cleanup
-    await r.delete(
-        *[
-            f"gdelt:slice:{slice_id}:events:parquet",
-            f"gdelt:slice:{slice_id}:gkg:parquet",
-            f"gdelt:slice:{slice_id}:mentions:parquet",
-            f"gdelt:slice:{slice_id}:neo4j",
-            f"gdelt:slice:{slice_id}:qdrant",
-        ]
-    )
+    # Keep the isolation marker for repeat runs on this disposable instance.
+    await r.delete(*[key async for key in r.scan_iter(match="gdelt:*")])
+    await qclient.close()
+    await r.aclose()

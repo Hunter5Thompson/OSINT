@@ -26,6 +26,7 @@ import httpx
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
 from config import settings
+from query_timing import timed_phase
 from rag.evidence import EvidenceItem, RetrievalProvenance, SourceRef, eligible_current_evidence
 from rag.excerpts import select_excerpt
 from rag.publication import check_publication
@@ -194,7 +195,8 @@ class CurrentResearch:
         )
         self._attempts.append(receipt)
         try:
-            async with asyncio.timeout(min(15, self._deadline - time.monotonic())):
+            deadline = min(15, self._deadline - time.monotonic())
+            async with timed_phase(f"tavily_{action}", deadline_s=deadline):
                 async with self._client.stream(
                     "POST",
                     f"{self._base_url}/{action}",
@@ -304,7 +306,8 @@ class CurrentResearch:
             return
         self._requests += 1
         try:
-            async with asyncio.timeout(min(10, self._deadline - time.monotonic())):
+            deadline = min(10, self._deadline - time.monotonic())
+            async with timed_phase("corpus_retrieval", deadline_s=deadline):
                 items = await self._local_reader(
                     question,
                     self._run.as_of - timedelta(hours=self._lookback_hours),

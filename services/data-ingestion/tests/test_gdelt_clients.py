@@ -23,6 +23,11 @@ def fake_backends(monkeypatch):
     return redis, neo4j, qdrant_client
 
 
+@pytest.fixture(autouse=True)
+def configure_journal_url(monkeypatch):
+    monkeypatch.setenv("GDELT_JOURNAL_REDIS_URL", "redis://journal.example/0")
+
+
 @pytest.mark.asyncio
 async def test_open_clients_batches_tei_embeds_and_closes_everything(fake_backends):
     from gdelt_raw.clients import open_clients
@@ -50,3 +55,13 @@ def test_cli_backfill_uses_batched_embeds(fake_backends, monkeypatch):
                                        "--to", "2026-08-14T18:15"])
     assert result.exit_code == 0, result.output
     assert captured["qdrant"]._embed_batch is not None
+
+
+@pytest.mark.asyncio
+async def test_shared_client_builder_rejects_missing_journal_url(fake_backends, monkeypatch):
+    from gdelt_raw.clients import open_clients
+
+    monkeypatch.delenv("GDELT_JOURNAL_REDIS_URL", raising=False)
+    monkeypatch.setenv("REDIS_URL", "redis://shared-cache.invalid/0")
+    with pytest.raises(RuntimeError, match="GDELT_JOURNAL_REDIS_URL"):
+        await open_clients()

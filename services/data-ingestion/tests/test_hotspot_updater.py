@@ -38,7 +38,7 @@ def curated(identifier):
 @pytest.mark.asyncio
 async def test_query_failure_is_not_a_zero_measurement(updater, monkeypatch):
     # Only this unit's thread-call boundary is mocked; no thread/runtime patch.
-    monkeypatch.setattr(hotspot_updater.asyncio, "to_thread", AsyncMock(side_effect=TimeoutError))
+    monkeypatch.setattr(hotspot_updater, "run_blocking", AsyncMock(side_effect=TimeoutError))
     with pytest.raises(TimeoutError):
         await updater._count_recent_mentions("Fixture")
 
@@ -158,7 +158,7 @@ async def test_redis_write_failure_is_not_a_successful_partial_snapshot(updater,
 
 @pytest.mark.asyncio
 async def test_successful_empty_query_is_zero(updater, monkeypatch):
-    monkeypatch.setattr(hotspot_updater.asyncio, "to_thread", AsyncMock(return_value=([], None)))
+    monkeypatch.setattr(hotspot_updater, "run_blocking", AsyncMock(return_value=([], None)))
     assert await updater._count_recent_mentions("Fixture") == 0
 
 

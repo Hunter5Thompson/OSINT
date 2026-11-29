@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 from pathlib import Path
 from typing import Any
@@ -15,6 +14,7 @@ from qdrant_client.models import Distance, PointStruct, VectorParams
 from config import Settings, settings
 from feeds.provenance import ingestion_timestamps, provenance_fields
 from feeds.telegram_models import ChannelConfig, ChannelsFile
+from feeds.thread_work import run_blocking
 from qdrant_doctor.schema import validate_collection_schema
 
 log = structlog.get_logger(__name__)
@@ -116,11 +116,11 @@ class TelegramCollector:
             return
 
         qdrant = await self._get_qdrant()
-        collections = await asyncio.to_thread(
+        collections = await run_blocking(
             lambda: qdrant.get_collections().collections
         )
         if not any(c.name == self._settings.qdrant_collection for c in collections):
-            await asyncio.to_thread(
+            await run_blocking(
                 qdrant.create_collection,
                 collection_name=self._settings.qdrant_collection,
                 vectors_config=VectorParams(
@@ -133,7 +133,7 @@ class TelegramCollector:
                 collection=self._settings.qdrant_collection,
             )
         else:
-            info = await asyncio.to_thread(
+            info = await run_blocking(
                 qdrant.get_collection,
                 self._settings.qdrant_collection,
             )
@@ -150,8 +150,9 @@ class TelegramCollector:
 
     async def _get_qdrant(self) -> QdrantClient:
         if self.qdrant is None:
-            self.qdrant = await asyncio.to_thread(
+            self.qdrant = await run_blocking(
                 QdrantClient,
+                on_cancel=lambda client: run_blocking(client.close),
                 url=self._settings.qdrant_url,
             )
         return self.qdrant
@@ -161,7 +162,7 @@ class TelegramCollector:
             await self.disconnect()
         finally:
             if self.qdrant is not None:
-                await asyncio.to_thread(self.qdrant.close)
+                await run_blocking(self.qdrant.close)
 
     async def _is_duplicate(self, content_hash: str) -> bool:
         """Check if message was already processed via Redis."""
@@ -690,7 +691,7 @@ class TelegramCollector:
 
         await self._ensure_collection()
         qdrant = await self._get_qdrant()
-        await asyncio.to_thread(
+        await run_blocking(
             qdrant.upsert,
             collection_name=self._settings.qdrant_collection,
             points=[PointStruct(id=point_id, vector=vector, payload=payload)],

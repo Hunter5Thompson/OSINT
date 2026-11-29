@@ -228,6 +228,7 @@ export function GlobeViewer({
       if (!viewer.isDestroyed()) {
         viewer.useDefaultRenderLoop = false;
         viewer.clock.shouldAnimate = false;
+        clearShaders(viewer);
       }
       if (nightLayerRef.current && viewerRef.current && !viewerRef.current.isDestroyed()) {
         viewerRef.current.imageryLayers.remove(nightLayerRef.current, true);
@@ -259,7 +260,8 @@ export function GlobeViewer({
     }
   }, [showCityBuildings]);
 
-  // Handle shader changes
+  // The shader belongs to the viewer acquired by the effect above. Re-run
+  // after any acquisition dependency changes, even if the mode stays the same.
   useEffect(() => {
     const viewer = viewerRef.current;
     if (!viewer || viewer.isDestroyed()) return;
@@ -280,7 +282,7 @@ export function GlobeViewer({
       default:
         break;
     }
-  }, [activeShader, generation]);
+  }, [activeShader, cesiumToken, onViewerReady, onPhotorealTilesetReady, generation]);
 
   return (
     <>

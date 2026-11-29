@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from urllib.parse import urlsplit
 
 import httpx
 import redis.asyncio as aioredis
@@ -44,15 +45,27 @@ class GDELTClients:
                     await self.redis.aclose()
 
 
+def open_journal_redis() -> aioredis.Redis:
+    url = os.environ.get("GDELT_JOURNAL_REDIS_URL", "").strip()
+    if not url:
+        raise RuntimeError("GDELT_JOURNAL_REDIS_URL must name the dedicated journal")
+    shared_cache = urlsplit(os.environ.get("REDIS_URL", "redis://localhost:6379/0"))
+    journal = urlsplit(url)
+    if (journal.hostname, journal.port or 6379) == (
+        shared_cache.hostname, shared_cache.port or 6379,
+    ):
+        raise RuntimeError("GDELT journal and shared cache must use separate Redis instances")
+    return aioredis.from_url(
+        url, decode_responses=True, socket_connect_timeout=5, socket_timeout=10,
+    )
+
+
 async def open_clients() -> GDELTClients:
     spatial_index = load_active_normalization_index(
         settings.spatial_catalog_path,
         crosswalk_path=settings.spatial_country_crosswalk_path,
     )
-    r = aioredis.from_url(
-        os.getenv("REDIS_URL", "redis://localhost:6379/0"),
-        decode_responses=True,
-    )
+    r = open_journal_redis()
     neo4j = Neo4jWriter(
         uri=os.getenv("NEO4J_URL", "bolt://localhost:7687"),
         user=os.getenv("NEO4J_USER", "neo4j"),

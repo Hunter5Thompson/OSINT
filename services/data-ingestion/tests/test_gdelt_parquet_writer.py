@@ -48,3 +48,27 @@ def test_partitioned_layout(tmp_path):
     )
     assert out.parent.name == "date=2026-04-25"
     assert out.parent.parent.name == "gkg"
+
+
+def test_fsync_publishes_partition_and_new_parent_entries(tmp_path, monkeypatch):
+    import os
+
+    base = tmp_path / "parquet"
+    partition = base / "events" / "date=2026-04-25"
+    final = partition / "20260425120000.parquet"
+    synced_after_publish = set()
+    fsync = os.fsync
+
+    def record_fsync(fd):
+        if final.exists():
+            synced_after_publish.add(Path(os.readlink(f"/proc/self/fd/{fd}")))
+        fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", record_fsync)
+    write_stream_parquet(
+        pl.DataFrame({"a": []}), base_path=base, stream="events",
+        date="2026-04-25", slice_id="20260425120000",
+    )
+
+    assert {partition, partition.parent, base, tmp_path} <= synced_after_publish
+    assert pl.read_parquet(final).is_empty()

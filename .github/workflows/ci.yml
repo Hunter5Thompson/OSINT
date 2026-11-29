@@ -325,6 +325,10 @@ jobs:
       - run: npm run type-check:browser
       - run: npm run build
       - run: npm run test:browser
+      - name: Verify WebGL recovery in the built frontend
+        env:
+          ODIN_BROWSER_ARTIFACTS: test-results/recovery
+        run: npm run test:browser -- --config playwright.recovery.config.ts
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:

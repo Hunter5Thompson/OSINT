@@ -16,6 +16,8 @@ class GDELTSettings(BaseSettings):
 
     base_url: str = "https://data.gdeltproject.org/gdeltv2"
     forward_interval_seconds: int = 900
+    forward_timeout_seconds: Annotated[float, Field(gt=0)] = 720
+    scheduled_replay_timeout_seconds: Annotated[float, Field(gt=0)] = 270
     # newest N slices a forward tick may catch up; older gaps -> backfill CLI
     forward_max_catchup_slices: int = 8
     # a 404 slice this many slices older than the announced one is treated as
@@ -42,7 +44,13 @@ class GDELTSettings(BaseSettings):
     nuclear_override_themes: Annotated[list[str], NoDecode] = Field(
         default_factory=lambda: ["NUCLEAR", "WMD", "WEAPONS_PROLIFERATION", "WEAPONS_*"]
     )
+    projection_timeout_seconds: Annotated[float, Field(gt=0)] = 240
+    projection_retry_seconds: Annotated[float, Field(gt=0)] = 300
+    projection_max_attempts: Annotated[int, Field(ge=1)] = 5
+    backfill_slice_timeout_seconds: Annotated[float, Field(gt=0)] = 900
     backfill_parallel_slices: int = 4
+    automatic_backfill_batch_size: Annotated[int, Field(ge=1)] = 4
+    automatic_backfill_budget_seconds: Annotated[float, Field(gt=0)] = 120
     backfill_default_days: int = 30
 
     @model_validator(mode="after")

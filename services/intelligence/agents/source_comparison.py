@@ -1,6 +1,5 @@
 """Compare source meanings without a channel for new factual premises."""
 
-import asyncio
 import json
 from dataclasses import dataclass
 from typing import Literal
@@ -8,6 +7,8 @@ from typing import Literal
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import HumanMessage, SystemMessage
 from pydantic import BaseModel, ConfigDict, Field
+
+from query_timing import timed_phase
 
 Relation = Literal["agreement", "contradiction", "different_assessments", "compatible"]
 RELATIONS: dict[str, str] = {
@@ -100,7 +101,7 @@ async def _check_relations(
     schema = PairMeanings.model_json_schema()
     schema["$defs"]["PairMeaning"]["properties"]["id"]["enum"] = sorted(ids)
     try:
-        async with asyncio.timeout(30):
+        async with timed_phase("source_comparison", deadline_s=30, model=model):
             response = await model.ainvoke(
                 [
                     SystemMessage(content=_RELATION_INSTRUCTIONS),
@@ -174,7 +175,7 @@ async def compare_sources(
         status="unavailable",
     )
     try:
-        async with asyncio.timeout(20):
+        async with timed_phase("comparison_verification", deadline_s=20, model=model):
             response = await model.ainvoke(
                 [
                     SystemMessage(

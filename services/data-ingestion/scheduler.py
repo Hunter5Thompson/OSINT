@@ -33,6 +33,7 @@ from feeds.ofac_collector import OFACCollector
 from feeds.portwatch_collector import PortWatchCollector
 from feeds.rss_collector import RSSCollector
 from feeds.telegram_collector import TelegramCollector
+from feeds.thread_work import run_blocking
 from feeds.tle_updater import TLEUpdater
 from feeds.ucdp_collector import UCDPCollector
 from feeds.usgs_collector import USGSCollector
@@ -75,7 +76,10 @@ async def _construct_off_loop[T](factory: Callable[..., T], **kwargs: object) ->
 
     QdrantClient performs a compatibility probe during initialization.
     """
-    return await asyncio.to_thread(factory, **kwargs)
+    async def close_late_owner(owner):
+        await owner.close()
+
+    return await run_blocking(factory, on_cancel=close_late_owner, **kwargs)
 
 
 # ---------------------------------------------------------------------------
@@ -145,252 +149,148 @@ async def check_ingestion_llm() -> None:
 # ---------------------------------------------------------------------------
 # Job wrapper functions (APScheduler calls these)
 # ---------------------------------------------------------------------------
-async def run_rss_collector() -> None:
-    """Collect RSS feeds."""
-    collector = await _construct_off_loop(
-        RSSCollector,
-        redis_client=_get_redis_client(),
-    )
+_SETUP_TIMEOUT = 30.0
+_CLOSE_TIMEOUT = 20.0
+_RUN_TIMEOUT = {
+    "rss": 900.0,
+    "tle": 120.0,
+    "hotspot": 300.0,
+    "telegram": 270.0,
+    "ucdp": 600.0,
+    "firms": 300.0,
+    "usgs": 300.0,
+    "military": 120.0,
+    "ofac": 600.0,
+    "correlation": 600.0,
+    "eonet": 300.0,
+    "gdacs": 300.0,
+    "hapi": 600.0,
+    "noaa_nhc": 300.0,
+    "portwatch": 600.0,
+    "gdelt_raw": 1800.0,
+    "fulltext": 900.0,
+}
+
+
+async def _run_owned(
+    job: str, factory, method: str, *, uses_settings=False, uses_redis=False, off_loop=True,
+) -> None:
     try:
-        await collector.collect()
+        async with asyncio.timeout(_SETUP_TIMEOUT):
+            kwargs = {}
+            if uses_settings:
+                kwargs["settings"] = settings
+            if uses_redis:
+                kwargs["redis_client"] = _get_redis_client()
+            owner = await _construct_off_loop(factory, **kwargs) if off_loop else factory(**kwargs)
     except Exception:
-        log.exception("rss_job_failed")
+        log.exception("feed_job_failed", job=job, phase="setup")
+        return
+    try:
+        async with asyncio.timeout(_RUN_TIMEOUT[job]):
+            await getattr(owner, method)()
+    except Exception:
+        log.exception("feed_job_failed", job=job, phase="collect")
     finally:
-        await collector.close()
+        try:
+            async with asyncio.timeout(_CLOSE_TIMEOUT):
+                await owner.close()
+        except Exception:
+            log.exception("feed_job_failed", job=job, phase="close")
+
+
+async def run_rss_collector() -> None:
+    await _run_owned("rss", RSSCollector, "collect", uses_redis=True)
 
 
 async def run_tle_updater() -> None:
-    """Update the explicitly selected satellite cache generation."""
-    updater = GPUpdater() if settings.satellite_orbit_format == "omm" else TLEUpdater()
-    try:
-        await updater.update()
-    except Exception:
-        log.exception("tle_job_failed")
-    finally:
-        await updater.close()
+    updater = GPUpdater if settings.satellite_orbit_format == "omm" else TLEUpdater
+    await _run_owned("tle", updater, "update", off_loop=False)
 
 
 async def run_hotspot_updater() -> None:
-    """Update geopolitical hotspot data."""
-    updater = await _construct_off_loop(HotspotUpdater)
-    try:
-        await updater.update()
-    except Exception:
-        log.exception("hotspot_job_failed")
-    finally:
-        await updater.close()
+    await _run_owned("hotspot", HotspotUpdater, "update")
 
 
 async def run_telegram_collector() -> None:
-    """Collect Telegram channel messages."""
-    collector = await _construct_off_loop(
-        TelegramCollector,
-        redis_client=_get_redis_client(),
-    )
-    try:
-        await collector.collect()
-    except Exception:
-        log.exception("telegram_job_failed")
-    finally:
-        await collector.close()
-
+    await _run_owned("telegram", TelegramCollector, "collect", uses_redis=True)
 
 
 async def run_ucdp_collector() -> None:
-    """Collect UCDP GED conflict events."""
-    collector = await _construct_off_loop(
-        UCDPCollector,
-        settings=settings,
-        redis_client=_get_redis_client(),
-    )
-    try:
-        await collector.collect()
-    except Exception:
-        log.exception("ucdp_job_failed")
-    finally:
-        await collector.close()
+    await _run_owned("ucdp", UCDPCollector, "collect", uses_settings=True, uses_redis=True)
 
 
 async def run_firms_collector() -> None:
-    """Collect NASA FIRMS thermal anomalies."""
-    collector = await _construct_off_loop(
-        FIRMSCollector,
-        settings=settings,
-        redis_client=_get_redis_client(),
-    )
-    try:
-        await collector.collect()
-    except Exception:
-        log.exception("firms_job_failed")
-    finally:
-        await collector.close()
+    await _run_owned("firms", FIRMSCollector, "collect", uses_settings=True, uses_redis=True)
 
 
 async def run_usgs_collector() -> None:
-    """Collect USGS earthquakes with nuclear enrichment."""
-    collector = await _construct_off_loop(
-        USGSCollector,
-        settings=settings,
-        redis_client=_get_redis_client(),
-    )
-    try:
-        await collector.collect()
-    except Exception:
-        log.exception("usgs_job_failed")
-    finally:
-        await collector.close()
+    await _run_owned("usgs", USGSCollector, "collect", uses_settings=True, uses_redis=True)
 
 
 async def run_military_collector() -> None:
-    """Collect military aircraft positions."""
-    collector = await _construct_off_loop(
-        MilitaryAircraftCollector,
-        settings=settings,
-        redis_client=_get_redis_client(),
-    )
-    try:
-        await collector.collect()
-    except Exception:
-        log.exception("military_job_failed")
-    finally:
-        await collector.close()
+    await _run_owned("military", MilitaryAircraftCollector, "collect",
+                     uses_settings=True, uses_redis=True)
 
 
 async def run_ofac_collector() -> None:
-    """Collect OFAC sanctions list."""
-    collector = await _construct_off_loop(
-        OFACCollector,
-        settings=settings,
-        redis_client=_get_redis_client(),
-    )
-    try:
-        await collector.collect()
-    except Exception:
-        log.exception("ofac_job_failed")
-    finally:
-        await collector.close()
+    await _run_owned("ofac", OFACCollector, "collect", uses_settings=True, uses_redis=True)
 
 
 async def run_correlation_job() -> None:
-    """Correlate FIRMS thermal anomalies with ACLED conflict events."""
-    job = await _construct_off_loop(
-        CorrelationJob,
-        settings=settings,
-        redis_client=_get_redis_client(),
-    )
-    try:
-        await job.run()
-    except Exception:
-        log.exception("correlation_job_failed")
-    finally:
-        await job.close()
+    await _run_owned("correlation", CorrelationJob, "run", uses_settings=True, uses_redis=True)
 
 
 async def run_eonet_collector() -> None:
-    """Collect NASA EONET natural events."""
-    collector = await _construct_off_loop(
-        EONETCollector,
-        settings=settings,
-        redis_client=_get_redis_client(),
-    )
-    try:
-        await collector.collect()
-    except Exception:
-        log.exception("eonet_job_failed")
-    finally:
-        await collector.close()
+    await _run_owned("eonet", EONETCollector, "collect", uses_settings=True, uses_redis=True)
 
 
 async def run_gdacs_collector() -> None:
-    """Collect GDACS global disaster alerts."""
-    collector = await _construct_off_loop(
-        GDACSCollector,
-        settings=settings,
-        redis_client=_get_redis_client(),
-    )
-    try:
-        await collector.collect()
-    except Exception:
-        log.exception("gdacs_job_failed")
-    finally:
-        await collector.close()
+    await _run_owned("gdacs", GDACSCollector, "collect", uses_settings=True, uses_redis=True)
 
 
 async def run_hapi_collector() -> None:
-    """Collect HAPI humanitarian data."""
-    collector = await _construct_off_loop(
-        HAPICollector,
-        settings=settings,
-        redis_client=_get_redis_client(),
-    )
-    try:
-        await collector.collect()
-    except Exception:
-        log.exception("hapi_job_failed")
-    finally:
-        await collector.close()
+    await _run_owned("hapi", HAPICollector, "collect", uses_settings=True, uses_redis=True)
 
 
 async def run_noaa_nhc_collector() -> None:
-    """Collect NOAA NHC tropical storm advisories."""
-    collector = await _construct_off_loop(
-        NOAANHCCollector,
-        settings=settings,
-        redis_client=_get_redis_client(),
-    )
-    try:
-        await collector.collect()
-    except Exception:
-        log.exception("noaa_nhc_job_failed")
-    finally:
-        await collector.close()
+    await _run_owned("noaa_nhc", NOAANHCCollector, "collect", uses_settings=True, uses_redis=True)
 
 
 async def run_portwatch_collector() -> None:
-    """Collect IMF PortWatch maritime trade data."""
-    collector = await _construct_off_loop(
-        PortWatchCollector,
-        settings=settings,
-        redis_client=_get_redis_client(),
+    await _run_owned(
+        "portwatch", PortWatchCollector, "collect", uses_settings=True, uses_redis=True,
     )
-    try:
-        await collector.collect()
-    except Exception:
-        log.exception("portwatch_job_failed")
-    finally:
-        await collector.close()
 
 
 async def run_gdelt_raw_collector() -> None:
-    """Wrap the GDELT raw-files collector in async context for APScheduler.
-
-    Imports lazily inside the function so scheduler startup doesn't pay the
-    cost of pulling in heavy clients (AsyncQdrantClient, Neo4j driver,
-    Polars-based writers) until the first scheduled run.
-    """
+    """Import the GDELT clients only when the job is scheduled."""
     try:
         from feeds.gdelt_raw_collector import run_once
-        await run_once()
     except Exception:
-        log.exception("gdelt_raw_job_failed")
+        log.exception("feed_job_failed", job="gdelt_raw", phase="setup")
+        return
+    try:
+        async with asyncio.timeout(_RUN_TIMEOUT["gdelt_raw"]):
+            await run_once()
+    except Exception:
+        log.exception("feed_job_failed", job="gdelt_raw", phase="collect")
 
 
 async def run_fulltext_collector() -> None:
-    """Think-tank full-text enrichment — opt-in (FULLTEXT_ENABLED)."""
     if not settings.fulltext_enabled:
         log.info("fulltext_job_disabled")
         return
-    down = await unavailable_dependencies()
+    try:
+        async with asyncio.timeout(_SETUP_TIMEOUT):
+            down = await unavailable_dependencies()
+    except Exception:
+        log.exception("feed_job_failed", job="fulltext", phase="setup")
+        return
     if down:
         log.warning("fulltext_job_skipped_dependencies_down", down=down)
         return
-    collector = await _construct_off_loop(FulltextCollector)   # Qdrant owner → off-loop
-    try:
-        await collector.collect()
-    except Exception:
-        log.exception("fulltext_job_failed")
-    finally:
-        await collector.close()
+    await _run_owned("fulltext", FulltextCollector, "collect")
 
 
 # ---------------------------------------------------------------------------
@@ -564,6 +464,11 @@ def create_scheduler() -> AsyncIOScheduler:
             replace_existing=True,
         )
 
+    initial = set(initial_collection_jobs())
+    startup_now = datetime.now(UTC)
+    for job in scheduler.get_jobs():
+        if job.func in initial:
+            job.modify(next_run_time=startup_now)
     return scheduler
 
 
@@ -626,12 +531,6 @@ async def main() -> None:
     # shows up in logs immediately instead of as a flood of pipeline errors
     # later.  Never raises — jobs continue regardless of outcome.
     await check_ingestion_llm()
-
-    # Run initial collection on startup (don't wait for first interval)
-    log.info("initial_collection_starting")
-    initial_tasks = [job() for job in initial_collection_jobs()]
-    await asyncio.gather(*initial_tasks, return_exceptions=True)
-    log.info("initial_collection_complete")
 
     # Block until shutdown signal
     await shutdown_event.wait()

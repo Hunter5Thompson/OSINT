@@ -1,10 +1,18 @@
 # ODIN/WorldView — Task Registry
 
-Stand: 07.11.2026. Dieses Registry ist die maßgebliche Status- und Stackübersicht.
+Stand: 27.11.2026. Dieses Registry ist die maßgebliche Status- und Stackübersicht.
 Die [technischen Briefings](docs/tasks/specifications.md) bewahren alle TASK-001–123-
 Aufträge; [historische Ergebnisse](docs/tasks/history-2026-10-10.md) und einzelne
 Reviews enthalten die Prüfbelege. Neue Sourcechecks schließen Merge, Release,
 Datenverifikation oder menschliche Abnahme nicht automatisch.
+
+**Architekturauftrag vom 27.11.2026.** Der [Umsetzungsplan v3](docs/plans/2026-11-27-architecture-implementation.md)
+enthält Reihenfolge, Abnahmekriterien und Freigaben. Der lokale
+[Umsetzungs- und Prüfbericht](docs/reviews/2026-11-27-architecture-implementation.md)
+dokumentiert Journal, Scheduler, Intelligence, Viewer und Chronik.
+Das [GDELT-Runbook](docs/operations/gdelt-journal.md) beschreibt Start,
+Übernahme, Restore und Diagnose. Die Zusammenführung der Chronik-Abfragelogik
+bleibt nach grüner Vertragsmatrix ein Backlogpunkt.
 
 Folgearbeit 06.11.2026: [Notebook-Originalpassagen im Lagebericht](docs/implementation/2026-11-06-notebook-depth.md)
 bindet die 84 ausgewählten neuen Quellen über ein unveränderliches Archiv ein.
@@ -38,7 +46,7 @@ Health und kontrollierter Replay im ausgelieferten Container bestanden;
 Gesamtmatrix: [Finding-/Abnahmegates](docs/reviews/2026-10-10-goal-gates.md).
 Menschliche Prüfung: [unbewertete Abnahmeunterlagen](docs/operations/goal-acceptance-2026-10-10.md).
 
-Aktueller Folgeauftrag: [fünf sequenzielle Stabilisierungspakete](
+Abgeschlossener Folgeauftrag: [fünf sequenzielle Stabilisierungspakete](
 docs/plans/2026-11-06-reliability-closure.md), einschließlich Integration und
 gezielter Rollouts mit Rückweg, vom Nutzer am 06.11.2026 freigegeben.
 P1–P5 sind im vereinbarten Umfang abgeschlossen und integriert (PR #154–158).

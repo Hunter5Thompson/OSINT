@@ -17,6 +17,7 @@ log = structlog.get_logger(__name__)
 async def run_once() -> None:
     clients = await open_clients()
     try:
+        await clients.state.journal_phase()
         await clients.neo4j.ensure_schema()
         await run_forward(clients.state, clients.neo4j, clients.qdrant,
                           Path(get_settings().parquet_path))

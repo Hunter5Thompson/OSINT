@@ -26,7 +26,7 @@ class _FakeClient:
     def __init__(self):
         self.calls = []
 
-    async def post(self, url, json, timeout=None):  # noqa: A002
+    async def post(self, url, json, timeout=None, headers=None):  # noqa: A002
         self.calls.append((url, json, timeout))
         return _FakeResponse()
 
@@ -57,7 +57,7 @@ async def test_stream_emits_status_then_result_with_shared_client():
 @pytest.mark.asyncio
 async def test_stream_emits_error_on_http_failure():
     class FailingClient:
-        async def post(self, url, json, timeout=None):  # noqa: A002
+        async def post(self, url, json, timeout=None, headers=None):  # noqa: A002
             raise intel_stream.httpx.ConnectError("down")
 
     events = [ev async for ev in intel_stream.stream_intel_query(query="q", client=FailingClient())]

@@ -207,3 +207,48 @@ async def test_fresh_backend_observation_can_supply_a_source_when_web_is_unavail
     assert result["research_coverage"]["situation"] == "evidence_available"
     assert result["research_coverage"]["status"] == "partial"
     assert item.evidence_id in result["analysis"]
+
+
+@pytest.mark.parametrize("supplemental_failure", [False, True])
+async def test_empty_baseline_preserves_final_coverage_at_query_boundary(
+    monkeypatch, supplemental_failure,
+):
+    monkeypatch.setattr(
+        settings, "current_research_expanded_lookback_hours",
+        settings.current_research_lookback_hours,
+    )
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        "rag.current.httpx.AsyncClient",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, json={"results": []}),
+        )),
+    )
+    monkeypatch.setattr(settings, "tavily_api_key", SecretStr("fixture"))
+    monkeypatch.setattr(settings, "tavily_api_url", "https://tavily.test")
+    monkeypatch.setattr(workflow, "_ensure_graph_client", lambda: None)
+    monkeypatch.setattr(workflow, "notebook_context", AsyncMock(return_value=[]))
+    model = AsyncMock()
+    model.ainvoke.return_value = AIMessage(content="Finished")
+    if supplemental_failure:
+        monkeypatch.setattr("agents.tools.graph_query._graph_client", None)
+        model.ainvoke.side_effect = [
+            AIMessage(content="", tool_calls=[{
+                "name": "query_knowledge_graph", "args": {"query": "timeline"}, "id": "optional",
+            }]),
+            AIMessage(content="Finished"),
+        ]
+    monkeypatch.setattr(workflow, "create_react_agent", lambda tools: model)
+    async with real_client(
+        transport=httpx.ASGITransport(app=main.app), base_url="http://test",
+    ) as client:
+        response = await client.post(
+            "/query", json={"query": "empty fixture", "spatial_relation": "either"},
+        )
+    assert response.status_code == 200, response.text
+    result = response.json()
+    expected_coverage = "partial" if supplemental_failure else "complete"
+    assert result["research_coverage"]["status"] == expected_coverage
+    assert result["status"] == ("partial" if supplemental_failure else "completed")
+    assert result["answerability"] == "insufficient_evidence"
+    assert not result["sources_used"] and not result["evidence_summary"]

@@ -7,7 +7,6 @@ Location and Qdrant projection.
 
 from __future__ import annotations
 
-import asyncio
 import math
 from datetime import UTC, datetime
 from typing import Any
@@ -17,6 +16,7 @@ from qdrant_client.models import PointStruct
 
 from feeds.base import BaseCollector
 from feeds.provenance import dataset_provenance
+from feeds.thread_work import run_blocking
 
 log = structlog.get_logger("gdacs_collector")
 
@@ -139,7 +139,7 @@ class GDACSCollector(BaseCollector):
                 f"{event['event_name']} - {event['event_type']} alert ({event['alert_level']})"
             )
 
-            existing = await asyncio.to_thread(
+            existing = await run_blocking(
                 self.qdrant.retrieve,
                 collection_name=self.settings.qdrant_collection,
                 ids=[point_id],

@@ -8,7 +8,7 @@ import structlog
 
 from gdelt_raw.downloader import LastUpdateEntry
 from gdelt_raw.run import run_forward, run_forward_slice
-from gdelt_raw.state import GDELTState
+from gdelt_raw.state import JOURNAL_META, GDELTState
 
 
 @pytest.mark.asyncio
@@ -19,6 +19,8 @@ async def test_parquet_written_before_external_stores(tmp_path, monkeypatch):
     # Mocks
     r = fakeredis.aioredis.FakeRedis(decode_responses=True)
     state = GDELTState(r)
+    state.r.info = AsyncMock(return_value={"used_memory": 0, "maxmemory": 128 * 1024**2})
+    await state.r.hset(JOURNAL_META, mapping={"version": "1", "phase": "ready"})
 
     async def fake_download(entry, out_dir):
         f = out_dir / entry.url.rsplit("/", 1)[-1]
@@ -74,6 +76,8 @@ async def test_store_state_not_advanced_on_failure(tmp_path, monkeypatch):
 
     r = fakeredis.aioredis.FakeRedis(decode_responses=True)
     state = GDELTState(r)
+    state.r.info = AsyncMock(return_value={"used_memory": 0, "maxmemory": 128 * 1024**2})
+    await state.r.hset(JOURNAL_META, mapping={"version": "1", "phase": "ready"})
 
     # Stub download + parse + filter — mark parquet streams as done
     async def fake_download(entry, out_dir, **kwargs):
@@ -102,7 +106,6 @@ async def test_store_state_not_advanced_on_failure(tmp_path, monkeypatch):
     monkeypatch.setattr("gdelt_raw.run._filter_and_write_parquet", fake_filter_write)
 
     # Neo4j writer that raises, Qdrant writer that succeeds
-    from unittest.mock import AsyncMock, MagicMock
     neo4j = MagicMock()
     neo4j.write_from_parquet = AsyncMock(side_effect=RuntimeError("boom"))
     qdrant = MagicMock()
@@ -136,6 +139,8 @@ async def test_store_state_not_advanced_on_failure(tmp_path, monkeypatch):
 async def test_failed_parquet_stream_stops_external_store_writes(tmp_path, monkeypatch):
     r = fakeredis.aioredis.FakeRedis(decode_responses=True)
     state = GDELTState(r)
+    state.r.info = AsyncMock(return_value={"used_memory": 0, "maxmemory": 128 * 1024**2})
+    await state.r.hset(JOURNAL_META, mapping={"version": "1", "phase": "ready"})
 
     async def fake_extract(entries, work, *, verify_md5=True):
         from gdelt_raw.run import ParsedSlice
@@ -196,6 +201,8 @@ async def test_slice_is_pending_before_external_write(tmp_path, monkeypatch):
 
     r = fakeredis.aioredis.FakeRedis(decode_responses=True)
     state = GDELTState(r)
+    state.r.info = AsyncMock(return_value={"used_memory": 0, "maxmemory": 128 * 1024**2})
+    await state.r.hset(JOURNAL_META, mapping={"version": "1", "phase": "ready"})
 
     # Stub download + parse + filter — mark parquet streams as done
     async def fake_download(entry, out_dir, **kwargs):
@@ -264,6 +271,8 @@ async def test_forward_skips_latest_slice_when_cdn_file_not_available(tmp_path, 
     """
     r = fakeredis.aioredis.FakeRedis(decode_responses=True)
     state = GDELTState(r)
+    state.r.info = AsyncMock(return_value={"used_memory": 0, "maxmemory": 128 * 1024**2})
+    await state.r.hset(JOURNAL_META, mapping={"version": "1", "phase": "ready"})
     slice_id = "20260425210000"
     entries = [
         LastUpdateEntry(0, "m", f"http://x/{slice_id}.export.CSV.zip", "events", slice_id),
@@ -318,6 +327,8 @@ def _recording_forward_slice(state, calls, unavailable=()):
 async def _forward_with(monkeypatch, tmp_path, *, last_done, latest, unavailable=()):
     r = fakeredis.aioredis.FakeRedis(decode_responses=True)
     state = GDELTState(r)
+    state.r.info = AsyncMock(return_value={"used_memory": 0, "maxmemory": 128 * 1024**2})
+    await state.r.hset(JOURNAL_META, mapping={"version": "1", "phase": "ready"})
     if last_done:
         await state.set_last_slice("parquet", last_done)
     calls: list = []
@@ -384,6 +395,28 @@ async def test_forward_catchup_is_bounded_to_recent_window(tmp_path, monkeypatch
 
 
 @pytest.mark.asyncio
+async def test_forward_window_records_every_discarded_slice(tmp_path, monkeypatch):
+    """Slices the regular window drops are journaled with a reason, not only logged."""
+    from gdelt_raw.config import get_settings
+
+    monkeypatch.setenv("GDELT_FORWARD_MAX_CATCHUP_SLICES", "4")
+    get_settings.cache_clear()
+    try:
+        state, calls = await _forward_with(
+            monkeypatch, tmp_path, last_done="20260926100000", latest="20260926114500")
+    finally:
+        get_settings.cache_clear()
+
+    assert [c[0] for c in calls] == [
+        "20260926110000", "20260926111500", "20260926113000", "20260926114500"]
+    # hget, not hgetall: fakeredis 2.36 + redis-py 8 skips decoding for hgetall.
+    dropped = ["20260926101500", "20260926103000", "20260926104500"]
+    assert [await state.r.hget("gdelt:journal:skipped", sid) for sid in dropped] == [
+        "forward_window"] * 3
+    assert await state.r.hlen("gdelt:journal:skipped") == 3
+
+
+@pytest.mark.asyncio
 async def test_forward_first_run_processes_only_announced_slice(tmp_path, monkeypatch):
     _, calls = await _forward_with(
         monkeypatch, tmp_path, last_done=None, latest="20260926114500")
@@ -441,6 +474,8 @@ async def test_older_slice_does_not_regress_forward_checkpoints(tmp_path):
     back, or the next forward tick would re-walk the whole gap."""
     r = fakeredis.aioredis.FakeRedis(decode_responses=True)
     state = GDELTState(r)
+    state.r.info = AsyncMock(return_value={"used_memory": 0, "maxmemory": 128 * 1024**2})
+    await state.r.hset(JOURNAL_META, mapping={"version": "1", "phase": "ready"})
     newest, old = "20260926213000", "20260814180000"
     for store in ("parquet", "neo4j", "qdrant"):
         await state.set_last_slice(store, newest)
@@ -470,3 +505,94 @@ async def test_older_slice_does_not_regress_forward_checkpoints(tmp_path):
     for store in ("parquet", "neo4j", "qdrant"):
         assert await state.get_last_slice(store) == newest
     assert await state.is_slice_fully_done(old)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_first_store_leaves_both_projections_pending(tmp_path, monkeypatch):
+    import asyncio
+
+    slice_id = "20260425120000"
+    state = GDELTState(fakeredis.aioredis.FakeRedis(decode_responses=True))
+    state.r.info = AsyncMock(return_value={"used_memory": 0, "maxmemory": 128 * 1024**2})
+    await state.r.hset(JOURNAL_META, mapping={"version": "1", "phase": "ready"})
+
+    async def publish(_parsed, sid, *, state, parquet_base):
+        for stream in ("events", "mentions", "gkg"):
+            await state.set_stream_parquet(sid, stream, "done")
+
+    monkeypatch.setattr("gdelt_raw.run._extract_and_parse", AsyncMock())
+    monkeypatch.setattr("gdelt_raw.run._filter_and_write_parquet", publish)
+    neo4j = MagicMock(write_from_parquet=AsyncMock(side_effect=asyncio.CancelledError))
+    qdrant = MagicMock(upsert_from_parquet=AsyncMock())
+
+    with pytest.raises(asyncio.CancelledError):
+        await run_forward_slice(
+            _lastupdate_for(slice_id), state=state, parquet_base=tmp_path,
+            neo4j_writer=neo4j, qdrant_writer=qdrant, tmp_dir=tmp_path / "work",
+        )
+
+    assert await state.get_last_slice("parquet") == slice_id
+    assert await state.list_pending("neo4j") == [slice_id]
+    assert await state.list_pending("qdrant") == [slice_id]
+    qdrant.upsert_from_parquet.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_invalid_second_queue_cannot_advance_cursor_or_write_store(tmp_path, monkeypatch):
+    from redis.exceptions import ResponseError
+
+    slice_id = "20260425120000"
+    state = GDELTState(fakeredis.aioredis.FakeRedis(decode_responses=True))
+    state.r.info = AsyncMock(return_value={"used_memory": 0, "maxmemory": 128 * 1024**2})
+    await state.r.hset(JOURNAL_META, mapping={"version": "1", "phase": "ready"})
+    await state.r.set("gdelt:pending:qdrant", "wrong type")
+
+    async def publish(_parsed, sid, *, state, parquet_base):
+        for stream in ("events", "mentions", "gkg"):
+            await state.set_stream_parquet(sid, stream, "done")
+
+    monkeypatch.setattr("gdelt_raw.run._extract_and_parse", AsyncMock())
+    monkeypatch.setattr("gdelt_raw.run._filter_and_write_parquet", publish)
+    neo4j = MagicMock(write_from_parquet=AsyncMock())
+    qdrant = MagicMock(upsert_from_parquet=AsyncMock())
+
+    with pytest.raises(ResponseError):
+        await run_forward_slice(
+            _lastupdate_for(slice_id), state=state, parquet_base=tmp_path,
+            neo4j_writer=neo4j, qdrant_writer=qdrant, tmp_dir=tmp_path / "work",
+        )
+
+    assert await state.get_last_slice("parquet") is None
+    assert await state.list_pending("neo4j") == []
+    neo4j.write_from_parquet.assert_not_awaited()
+    qdrant.upsert_from_parquet.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_restart_recovers_published_slice_outside_normal_catchup(tmp_path, monkeypatch):
+    from gdelt_raw.writers.parquet_writer import write_stream_parquet
+
+    state = GDELTState(fakeredis.aioredis.FakeRedis(decode_responses=True))
+    state.r.info = AsyncMock(return_value={"used_memory": 0, "maxmemory": 128 * 1024**2})
+    await state.r.hset(JOURNAL_META, mapping={"version": "1", "phase": "ready"})
+    await state.set_last_slice("parquet", "20260425000000")
+    sid = "20260425001500"
+    for stream in ("events", "mentions", "gkg"):
+        write_stream_parquet(
+            pl.DataFrame({"fixture": [1]}), base_path=tmp_path, stream=stream,
+            date="2026-04-25", slice_id=sid,
+        )
+    monkeypatch.setattr("gdelt_raw.run.fetch_lastupdate", AsyncMock(
+        return_value=_lastupdate_for("20260425060000"),
+    ))
+    calls = []
+    monkeypatch.setattr("gdelt_raw.run.run_forward_slice", _recording_forward_slice(state, calls))
+    neo4j = MagicMock(write_from_parquet=AsyncMock())
+    qdrant = MagicMock(upsert_from_parquet=AsyncMock())
+
+    await run_forward(state, neo4j, qdrant, tmp_path)
+
+    assert sid not in [entry[0] for entry in calls]
+    neo4j.write_from_parquet.assert_awaited_once_with(tmp_path, sid, "2026-04-25")
+    qdrant.upsert_from_parquet.assert_awaited_once_with(tmp_path, sid, "2026-04-25")
+    assert await state.is_slice_fully_done(sid)

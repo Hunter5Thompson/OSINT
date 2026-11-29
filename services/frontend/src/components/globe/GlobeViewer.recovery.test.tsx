@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
-import { expect, it, vi } from "vitest";
-import { applyCRTShader } from "../shaders/shaderUtils";
+import { StrictMode } from "react";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { applyCRTShader, clearShaders } from "../shaders/shaderUtils";
 import { GlobeViewer } from "./GlobeViewer";
 import { disposeParkedViewer } from "./viewerLease";
 
@@ -9,6 +10,12 @@ const state = vi.hoisted(() => ({ viewers: [] as {
 }[] }));
 vi.mock("cesium", () => ({
   Ion: {},
+  Terrain: { fromWorldTerrain: () => ({}) },
+  Cesium3DTileset: { fromIonAssetId: () => Promise.reject(new Error("offline")) },
+  createOsmBuildingsAsync: () => Promise.reject(new Error("offline")),
+  IonWorldImageryStyle: { ROAD: 1 },
+  createWorldImageryAsync: () => Promise.reject(new Error("offline")),
+  IonImageryProvider: { fromAssetId: () => Promise.reject(new Error("offline")) },
   Viewer: class {
     constructor(container: HTMLElement, options: { showRenderLoopErrors: boolean }) {
       expect(options.showRenderLoopErrors).toBe(false);
@@ -16,7 +23,7 @@ vi.mock("cesium", () => ({
       const canvas = document.createElement("canvas"); container.append(canvas);
       const viewer = {
         canvas, useDefaultRenderLoop: true, clock: { shouldAnimate: true },
-        scene: { canvas, globe: {}, fog: {}, renderError: { addEventListener: () => () => {} } },
+        scene: { canvas, globe: {}, fog: {}, setTerrain: vi.fn(), renderError: { addEventListener: () => () => {} } },
         camera: { setView: vi.fn() }, resize: vi.fn(), isDestroyed: () => destroyed,
         destroy: vi.fn(() => { destroyed = true; canvas.remove(); }),
       };
@@ -51,4 +58,33 @@ it("rebuilds the owned viewer after failure and ignores the old canvas", () => {
   expect(state.viewers[1]!.destroy).not.toHaveBeenCalled();
   disposeParkedViewer();
   expect(state.viewers[1]!.destroy).toHaveBeenCalledOnce();
+});
+
+
+beforeEach(() => { state.viewers.length = 0; vi.clearAllMocks(); });
+afterEach(disposeParkedViewer);
+
+it("reapplies CRT when the viewer token changes while the shader is unchanged", () => {
+  const ready = vi.fn();
+  const view = render(<GlobeViewer onViewerReady={ready} cesiumToken="" activeShader="crt" showCountryBorders={false} showCityBuildings={false} />);
+  const first = state.viewers[0]!;
+  view.rerender(<GlobeViewer onViewerReady={ready} cesiumToken="fixture-token" activeShader="crt" showCountryBorders={false} showCityBuildings={false} />);
+  expect(first.destroy).toHaveBeenCalledOnce();
+  expect(applyCRTShader).toHaveBeenNthCalledWith(2, state.viewers[1]);
+  view.unmount();
+});
+
+it("cleans the parked shader on StrictMode cleanup and reuse with none", () => {
+  const ready = vi.fn();
+  const view = render(<StrictMode><GlobeViewer onViewerReady={ready} cesiumToken="" activeShader="crt" showCountryBorders={false} showCityBuildings={false} /></StrictMode>);
+  const viewer = state.viewers[0]!;
+  expect(state.viewers).toHaveLength(1);
+  expect(ready).toHaveBeenCalledTimes(2);
+  view.unmount();
+  expect(viewer.useDefaultRenderLoop).toBe(false);
+  expect(clearShaders).toHaveBeenCalledTimes(4);
+  const next = render(<GlobeViewer onViewerReady={ready} cesiumToken="" activeShader="none" showCountryBorders={false} showCityBuildings={false} />);
+  expect(state.viewers).toHaveLength(1);
+  expect(applyCRTShader).toHaveBeenCalledTimes(2);
+  next.unmount();
 });

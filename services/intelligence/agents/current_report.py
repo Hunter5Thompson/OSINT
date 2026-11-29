@@ -1,6 +1,5 @@
 """Current source findings; forecasts stay an explicitly unassessed framework."""
 
-import asyncio
 import json
 import re
 from dataclasses import dataclass
@@ -14,6 +13,7 @@ from agents.source_check import StatementCheck, check_statements
 from agents.source_comparison import SourceComparison, compare_sources
 from distill_capture import capture_synthesis_input
 from graph.result import PipelineFailureError
+from query_timing import timed_phase
 from rag.evidence import EvidenceItem
 from rag.excerpts import complete_passages
 
@@ -81,7 +81,7 @@ async def _repair_findings(
     schema = Repairs.model_json_schema()
     schema["$defs"]["Repair"]["properties"]["id"]["enum"] = sorted(ids)
     try:
-        async with asyncio.timeout(30):
+        async with timed_phase("source_repair", deadline_s=30, model=model):
             response = await model.ainvoke(
                 [
                     SystemMessage(
@@ -168,7 +168,7 @@ async def _recover_findings(
     schema = CurrentDraft.model_json_schema()
     schema["$defs"]["Finding"]["properties"]["passage_id"]["enum"] = list(passages)
     try:
-        async with asyncio.timeout(25):
+        async with timed_phase("comparison_draft", deadline_s=25, model=model):
             response = await model.ainvoke(
                 [
                     SystemMessage(
@@ -372,18 +372,19 @@ async def compose_current_report(
     ]
     capture_synthesis_input(question, messages)
     for _attempt in range(2):
-        response = await model.ainvoke(
-            messages,
-            max_tokens=1600,
-            extra_body={"chat_template_kwargs": {"enable_thinking": False}},
-            response_format={
-                "type": "json_schema",
-                "json_schema": {
-                    "name": "current_report",
-                    "schema": schema,
+        async with timed_phase("model_draft", model=model):
+            response = await model.ainvoke(
+                messages,
+                max_tokens=1600,
+                extra_body={"chat_template_kwargs": {"enable_thinking": False}},
+                response_format={
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "current_report",
+                        "schema": schema,
+                    },
                 },
-            },
-        )
+            )
         error = ""
         try:
             if (
@@ -416,7 +417,7 @@ async def compose_current_report(
     checked = StatementCheck(set(), False)
     comparison = SourceComparison()
     try:
-        async with asyncio.timeout(ANALYSIS_BUDGET_S):
+        async with timed_phase("report_checks", deadline_s=ANALYSIS_BUDGET_S):
             checked = await check_statements(pairs, model)
             if checked.available and checked.feedback:
                 draft, checked = await _repair_findings(draft, passages, checked, model)

@@ -12,6 +12,7 @@ from langchain_core.messages import BaseMessage, HumanMessage
 
 from graph.assessment import parse_assessment
 from graph.result import PipelineFailureError
+from query_timing import timed_phase
 
 _IDENTITY = re.compile(r"(?<![\w-])ev-[\w-]+")
 _CITATION = re.compile(r"\[(ev-[\w-]+)\]|`(ev-[\w-]+)`|(?<![\w-])(ev-[\w-]+)")
@@ -38,13 +39,14 @@ async def compose_report(
     for _attempt in range(2):
         # Reserve the revision's allowance for the actual report. Otherwise the
         # deployed Qwen server can spend it entirely on reasoning and return "".
-        response = (
-            await model.ainvoke(
-                conversation, extra_body={"chat_template_kwargs": {"enable_thinking": False}},
-                max_tokens=2000,
+        async with timed_phase("model_draft", model=model):
+            response = (
+                await model.ainvoke(
+                    conversation, extra_body={"chat_template_kwargs": {"enable_thinking": False}},
+                    max_tokens=2000,
+                )
+                if _attempt else await model.ainvoke(conversation)
             )
-            if _attempt else await model.ainvoke(conversation)
-        )
         text = response.content if isinstance(response.content, str) else ""
         # Accept formatting differences, never approximate an evidence identity.
         cited = set(_IDENTITY.findall(text))

@@ -172,3 +172,27 @@ async def test_replay_does_not_regress_newer_last_slice(tmp_path):
                         qdrant_writer=qdrant)
 
     assert await state.get_last_slice("neo4j") == new_slice  # not regressed to old
+
+
+@pytest.mark.asyncio
+async def test_ten_blocked_slices_do_not_starve_a_healthy_slice(tmp_path):
+    from datetime import datetime, timedelta
+
+    state = GDELTState(fakeredis.aioredis.FakeRedis(decode_responses=True))
+    start = datetime(2026, 4, 25, 9)
+    older = [(start + timedelta(minutes=15 * i)).strftime("%Y%m%d%H%M%S") for i in range(10)]
+    healthy = "20260425120000"
+    for sid in [*older, healthy]:
+        await state.add_pending("neo4j", sid)
+    _make_parquet_streams(tmp_path, healthy)
+    neo4j = MagicMock(write_from_parquet=AsyncMock())
+    qdrant = MagicMock(upsert_from_parquet=AsyncMock())
+
+    for _ in range(2):
+        await replay_pending(
+            state, parquet_base=tmp_path, neo4j_writer=neo4j, qdrant_writer=qdrant, limit=10,
+        )
+
+    neo4j.write_from_parquet.assert_awaited_once_with(tmp_path, healthy, "2026-04-25")
+    assert await state.get_store_state(healthy, "neo4j") == "done"
+    assert set(await state.list_pending("neo4j")) == set(older)
